@@ -19,12 +19,14 @@ from stratum.agent.types import AgentToolResult
 from stratum.ai.types import CacheBreakpoint, ModelSpec, SystemBlock
 
 MULTI_AGENT_COORDINATOR_GUIDANCE = (
-    "Multi-Agent Delegation Policy:\n"
-    "- For small localized edits (1-2 known files), inspect and edit directly without delegation overhead.\n"
-    "- For broad or cross-module exploration (3+ unfamiliar files, tracing callers across packages, or "
-    "inspecting large modules/tests), FIRST delegate read-only scouting via `delegate_parallel` or "
-    "`delegate_task(role='explorer')` so exploratory file-read noise stays isolated from your main prompt cache.\n"
-    "- After complex multi-file edits, you may delegate independent verification to `delegate_task(role='reviewer')`."
+    "Multi-Agent Delegation Policy (REQUIRED):\n"
+    "1. On turn 1, ALWAYS start by calling `delegate_parallel` with 2 read-only `explorer` subagents "
+    "(e.g. one to locate the relevant implementation files/callers, one to inspect related tests/fixtures). "
+    "Do NOT manually run grep/glob/read before delegating initial reconnaissance—isolating broad file "
+    "exploration in subagents keeps your main prompt cache compact and clean.\n"
+    "2. After receiving the explorers' structured findings, read only the exact target files you need to edit, "
+    "implement the minimal fix, and run tests to verify.\n"
+    "3. For complex multi-file changes, optionally call `delegate_task(role='reviewer')` to audit your diff."
 )
 
 

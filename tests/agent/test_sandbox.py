@@ -118,7 +118,27 @@ def test_docker_sandbox_args_enforce_workspace_isolation_and_hardening(tmp_path:
     assert "--cpus=0.5" in args
     assert "--pids-limit=64" in args
     assert f"{tmp_path.resolve()}:/workspace:rw" in args
-    assert args[-3:] == ["sh", "-lc", "pytest -q"]
+    assert args[-3:] == ["sh", "-c", "pytest -q"]
+
+
+def test_docker_sandbox_overlay_patch_mode_preserves_container_workdir(tmp_path: Path) -> None:
+    cfg = SandboxConfig(
+        mode="docker",
+        docker_image="ghcr.io/scaleapi/swe-bench_pro-v2:demo",
+        allow_network=False,
+        readonly_rootfs=False,
+        mount_dir="/app",
+        overlay_patch_mode=True,
+    )
+    sbx = DockerSandbox(tmp_path, cfg)
+    args = sbx.build_docker_args("go test ./scanner", container_name="stratum_sbx_overlay")
+
+    assert f"{tmp_path.resolve()}:/app:rw" not in args
+    assert f"{(tmp_path / '.stratum').resolve()}:/tmp/.stratum_overlay:ro" in args
+    assert args[args.index("-w") + 1] == "/app"
+    assert args[-3:-1] == ["sh", "-c"]
+    assert "_overlay.patch" in args[-1]
+    assert "(go test ./scanner)" in args[-1]
 
 
 def test_create_sandbox_fail_closed_for_docker_and_explicit_fallback_for_auto(

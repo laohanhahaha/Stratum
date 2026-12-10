@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -302,11 +304,59 @@ def _parse_string_list(raw: Any) -> tuple[str, ...]:
 def _infer_swebench_verify_command(fail_to_pass: tuple[str, ...]) -> str:
     if not fail_to_pass:
         return "pytest -q"
-    # Pytest-style node ids (e.g. tests/test_foo.py::test_bar) can be passed directly
+    # Pytest-style node ids (e.g. tests/test_foo.py::test_bar[param]) can be passed directly
     if all("::" in t or t.endswith(".py") for t in fail_to_pass):
-        targets = " ".join(fail_to_pass[:12])
+        targets = " ".join(shlex.quote(t) for t in fail_to_pass[:20])
         return f"pytest -q {targets}"
     return "pytest -q"
+
+
+def _regex_escape_js(text: str) -> str:
+    return re.sub(r"([.*+?^${}()|\[\]\\/])", r"\\\1", text)
+
+
+def _go_test_packages_from_patch(test_patch: str | None) -> list[str]:
+    """Extract unique Go package directories containing modified `*_test.go` files."""
+    if not test_patch:
+        return []
+    pkgs: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"^\+\+\+ b/(.+_test\.go)$", test_patch, flags=re.MULTILINE):
+        rel = match.group(1).strip()
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        pkg = f"./{parent}" if parent else "."
+        if pkg not in seen:
+            seen.add(pkg)
+            pkgs.append(pkg)
+    return pkgs
+
+
+def _js_test_files_from_patch(test_patch: str | None) -> list[str]:
+    if not test_patch:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(
+        r"^\+\+\+ b/(.+\.(?:test|spec)\.[jt]sx?|.+[-_]test\.[jt]sx?|.+Test\.[jt]sx?)$",
+        test_patch,
+        flags=re.MULTILINE,
+    ):
+        rel = match.group(1).strip()
+        if rel and rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return out
+
+
+def _js_test_files_from_f2p(fail_to_pass: tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in fail_to_pass:
+        head = raw.split(" | ")[0].split("::")[0].strip()
+        if head.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")) and head not in seen:
+            seen.add(head)
+            out.append(head)
+    return out
 
 
 def _extract_test_cmd(item: dict[str, Any], fail_to_pass: tuple[str, ...]) -> str:
@@ -323,16 +373,89 @@ def _extract_test_cmd(item: dict[str, Any], fail_to_pass: tuple[str, ...]) -> st
             return " && ".join(cleaned)
 
     lang = str(item.get("repo_language") or item.get("language") or "").strip().lower()
+    repo = str(item.get("repo") or "").strip().lower()
+    raw_test_patch = str(item.get("test_patch") or "")
     selected_files = _parse_string_list(item.get("selected_test_files_to_run"))
-    if selected_files and all(f.endswith(".py") for f in selected_files):
-        return "pytest -q " + " ".join(selected_files[:12])
 
-    if lang in ("go", "golang") and fail_to_pass:
-        # Go test names in SWE-bench Pro fail_to_pass (e.g. TestTLSInsecure)
-        pattern = "|".join(t.split("::")[-1].strip() for t in fail_to_pass[:20] if t.strip())
-        if pattern:
-            return f"go test -v -run '^({pattern})$' ./..."
-        return "go test ./..."
+    # Python: prefer exact fail_to_pass pytest node IDs when present (avoids unrelated optional-dep tests)
+    py_prefix = "PYTHONPATH=/app/lib " if repo == "ansible/ansible" else ""
+    if (
+        lang in ("", "py", "python")
+        and fail_to_pass
+        and all(".py::" in t for t in fail_to_pass)
+    ):
+        return f"{py_prefix}pytest -q " + " ".join(shlex.quote(t) for t in fail_to_pass[:20])
+    if selected_files and all(f.endswith(".py") for f in selected_files):
+        return f"{py_prefix}pytest -q " + " ".join(shlex.quote(f) for f in selected_files[:12])
+
+    if lang in ("go", "golang"):
+        pkgs = _go_test_packages_from_patch(raw_test_patch) or ["./..."]
+        pkg_arg = " ".join(pkgs[:8])
+        # Extract unique top-level Go test function names (strip subtest `/...` suffixes)
+        top_tests: list[str] = []
+        seen_tests: set[str] = set()
+        for raw_t in fail_to_pass[:24]:
+            base = raw_t.split("::")[-1].split("/")[0].strip()
+            if base and base not in seen_tests:
+                seen_tests.add(base)
+                top_tests.append(base)
+        if top_tests:
+            pattern = "|".join(re.escape(t) for t in top_tests)
+            return f"go test -v -run '^({pattern})$' {pkg_arg}"
+        return f"go test -v {pkg_arg}"
+
+    if lang in ("js", "javascript", "ts", "typescript"):
+        js_files = [
+            f
+            for f in selected_files
+            if f.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"))
+        ]
+        if "nodebb" in repo:
+            # Group fail_to_pass by spec file; NodeBB requires redis-server + databasemock.js
+            by_file: dict[str, list[str]] = {}
+            for raw_f2p in fail_to_pass[:20]:
+                if " | " in raw_f2p:
+                    parts = [p.strip() for p in raw_f2p.split(" | ")]
+                    if parts[0].endswith(".js"):
+                        by_file.setdefault(parts[0], []).append(parts[-1])
+            if by_file:
+                runs: list[str] = []
+                for spec_file, titles in by_file.items():
+                    if "socket.io" in spec_file and titles:
+                        grep_pat = "|".join(_regex_escape_js(s) for s in titles)
+                        runs.append(
+                            f"npx mocha --exit --grep {shlex.quote(grep_pat)} test/mocks/databasemock.js {spec_file}"
+                        )
+                    else:
+                        runs.append(f"npx mocha --exit test/mocks/databasemock.js {spec_file}")
+                return "redis-server --daemonize yes && " + " && ".join(runs)
+            specs = [f for f in js_files if "/mocks/" not in f] or js_files
+            if specs:
+                return "redis-server --daemonize yes && npx mocha --exit test/mocks/databasemock.js " + " ".join(specs[:8])
+            return "redis-server --daemonize yes && npx mocha --exit"
+        if "element-web" in repo:
+            target_specs = _js_test_files_from_f2p(fail_to_pass) or _js_test_files_from_patch(raw_test_patch) or js_files
+            if target_specs:
+                return "npx jest --runInBand " + " ".join(shlex.quote(f) for f in target_specs[:8])
+            return "npx jest --runInBand"
+        if "protonmail/webclients" in repo:
+            patch_specs = _js_test_files_from_patch(raw_test_patch)
+            target_specs = patch_specs or js_files
+            # Monorepo: applications/<app>/... runs jest from applications/<app>
+            app_prefixes = [f.split("/", 2)[:2] for f in target_specs if f.startswith("applications/")]
+            if app_prefixes:
+                app_dir = "/".join(app_prefixes[0])
+                rel_specs = [
+                    f[len(app_dir) + 1 :] for f in target_specs if f.startswith(app_dir + "/")
+                ]
+                if rel_specs:
+                    return f"cd {app_dir} && npx jest --runInBand " + " ".join(shlex.quote(f) for f in rel_specs[:8])
+            if target_specs:
+                return "npx jest --runInBand " + " ".join(shlex.quote(f) for f in target_specs[:8])
+            return "npx jest --runInBand"
+        if js_files:
+            return "npm test -- " + " ".join(js_files[:8])
+        return "npm test"
 
     return _infer_swebench_verify_command(fail_to_pass)
 

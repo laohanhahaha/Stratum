@@ -92,7 +92,7 @@ ROLE_SPECS: dict[SubagentRole, AgentRoleSpec] = {
             "and finish with a concise, high-signal structured summary (under 400 words)."
         ),
         allowed_tools=READ_ONLY_TOOL_NAMES,
-        default_max_turns=8,
+        default_max_turns=5,
         can_mutate_workspace=False,
     ),
     "reviewer": AgentRoleSpec(
@@ -194,7 +194,7 @@ class SubagentOrchestrator:
         max_concurrency: int = 3,
         max_parallel_tasks: int = 4,
         max_summary_chars: int = 3_500,
-        default_wall_time_sec: float = 120.0,
+        default_wall_time_sec: float = 90.0,
         event_sink: SubagentEventSink | None = None,
         model_override: ModelSpec | None = None,
         role_models: Mapping[SubagentRole, ModelSpec] | None = None,

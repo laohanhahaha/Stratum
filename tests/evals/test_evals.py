@@ -392,3 +392,37 @@ def test_task_docker_sandbox_wiring_and_paired_ablation_report(
     )
     assert "## Paired Ablation vs `baseline`" in md
     assert "| `cache_aware_full` | 2 | 1 | +1 | -0 | +50.0pp | -61.1% | -50.0% |" in md
+
+
+def test_polyglot_swebench_pro_verify_command_extraction() -> None:
+    go_task = task_from_dict(
+        {
+            "instance_id": "vuls_go_1",
+            "repo": "future-architect/vuls",
+            "repo_language": "go",
+            "base_commit": "abc123",
+            "problem_statement": "Fix CPE conversion.",
+            "test_patch": "diff --git a/contrib/snmp2cpe/pkg/cpe/cpe_test.go b/contrib/snmp2cpe/pkg/cpe/cpe_test.go\n--- a/contrib/snmp2cpe/pkg/cpe/cpe_test.go\n+++ b/contrib/snmp2cpe/pkg/cpe/cpe_test.go\n@@ -1 +1 @@\n",
+            "fail_to_pass": ["TestConvert", "TestConvert/FortiSwitch-108E"],
+        }
+    )
+    assert go_task.verify_command == "go test -v -run '^(TestConvert)$' ./contrib/snmp2cpe/pkg/cpe"
+
+    py_task = task_from_dict(
+        {
+            "instance_id": "qb_py_1",
+            "repo": "qutebrowser/qutebrowser",
+            "repo_language": "python",
+            "base_commit": "def456",
+            "problem_statement": "Fix version attribute check.",
+            "selected_test_files_to_run": [
+                "tests/unit/utils/test_version.py",
+                "tests/unit/components/test_blockutils.py",
+            ],
+            "fail_to_pass": [
+                "tests/unit/utils/test_version.py::TestModuleVersions::test_version_attribute[VERSION-0]"
+            ],
+        }
+    )
+    assert "tests/unit/utils/test_version.py::TestModuleVersions::test_version_attribute[VERSION-0]" in py_task.verify_command
+    assert "test_blockutils.py" not in py_task.verify_command

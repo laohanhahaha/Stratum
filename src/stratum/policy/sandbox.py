@@ -66,6 +66,7 @@ class SandboxConfig:
     pids_limit: int = 128
     readonly_rootfs: bool = True
     mount_dir: str = "/workspace"
+    overlay_patch_mode: bool = False
     sanitize_env: bool = True
     allowed_env_vars: tuple[str, ...] = DEFAULT_ALLOWED_ENV_VARS
     secret_env_patterns: tuple[str, ...] = DEFAULT_SECRET_ENV_PATTERNS
@@ -297,6 +298,54 @@ class DockerSandbox:
         self.cwd = cwd.resolve()
         self.config = config or SandboxConfig(mode="docker")
 
+    def _export_overlay_patch(self) -> Path:
+        """Write current workspace diff (against stratum_base or HEAD) to .stratum/_overlay.patch."""
+        overlay_dir = self.cwd / ".stratum"
+        overlay_dir.mkdir(parents=True, exist_ok=True)
+        patch_file = overlay_dir / "_overlay.patch"
+        if not (self.cwd / ".git").exists():
+            patch_file.write_bytes(b"")
+            return patch_file
+
+        untracked = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=str(self.cwd),
+            capture_output=True,
+            check=False,
+        )
+        new_files = [
+            line.strip()
+            for line in untracked.stdout.decode("utf-8", errors="replace").splitlines()
+            if line.strip() and not line.strip().startswith(".stratum/")
+        ]
+        if new_files:
+            subprocess.run(
+                ["git", "add", "-N", "--", *new_files],
+                cwd=str(self.cwd),
+                capture_output=True,
+                check=False,
+            )
+
+        base_ref = "HEAD"
+        has_base = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "stratum_base"],
+            cwd=str(self.cwd),
+            capture_output=True,
+            check=False,
+        )
+        if has_base.returncode == 0:
+            base_ref = "stratum_base"
+
+        diff = subprocess.run(
+            ["git", "diff", base_ref],
+            cwd=str(self.cwd),
+            capture_output=True,
+            check=False,
+        )
+        patch_text = diff.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        patch_file.write_text(patch_text, encoding="utf-8", newline="\n")
+        return patch_file
+
     def build_docker_args(self, command: str, *, container_name: str) -> list[str]:
         cfg = self.config
         args = [
@@ -317,14 +366,33 @@ class DockerSandbox:
             args.append("--network=none")
         if cfg.readonly_rootfs:
             args.extend(["--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"])
-        args.extend(
-            [
-                "-v",
-                f"{self.cwd}:{cfg.mount_dir}:rw",
-                "-w",
-                cfg.mount_dir,
-            ]
-        )
+        if cfg.overlay_patch_mode:
+            overlay_dir = (self.cwd / ".stratum").resolve()
+            overlay_dir.mkdir(parents=True, exist_ok=True)
+            args.extend(
+                [
+                    "-v",
+                    f"{overlay_dir}:/tmp/.stratum_overlay:ro",
+                    "-w",
+                    cfg.mount_dir,
+                ]
+            )
+            effective_cmd = (
+                "if [ -s /tmp/.stratum_overlay/_overlay.patch ]; then "
+                "git apply --whitespace=nowarn /tmp/.stratum_overlay/_overlay.patch || "
+                "git apply --ignore-whitespace --whitespace=nowarn /tmp/.stratum_overlay/_overlay.patch; "
+                f"fi && ({command})"
+            )
+        else:
+            args.extend(
+                [
+                    "-v",
+                    f"{self.cwd}:{cfg.mount_dir}:rw",
+                    "-w",
+                    cfg.mount_dir,
+                ]
+            )
+            effective_cmd = command
         if cfg.readonly_rootfs:
             args.extend(["-e", "HOME=/tmp", "-e", "TMPDIR=/tmp"])
         args.extend(
@@ -333,8 +401,8 @@ class DockerSandbox:
                 "PYTHONDONTWRITEBYTECODE=1",
                 cfg.docker_image,
                 "sh",
-                "-lc",
-                command,
+                "-c",
+                effective_cmd,
             ]
         )
         return args
@@ -369,6 +437,9 @@ class DockerSandbox:
                 backend=self.name,
                 isolated=self.isolated,
             )
+
+        if self.config.overlay_patch_mode:
+            self._export_overlay_patch()
 
         cid = f"stratum_sbx_{uuid.uuid4().hex[:10]}"
         docker_args = self.build_docker_args(command, container_name=cid)

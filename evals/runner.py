@@ -53,6 +53,7 @@ from .workspace import (
     IsolationMode,
     apply_post_test_patch,
     extract_model_patch,
+    image_has_baked_repo,
     prepare_task_workspace,
     verify_workspace,
 )
@@ -265,6 +266,7 @@ def _build_eval_sandbox(
     if simulate or not use_task_docker or not effective_img:
         return None
     mount_dir = _resolve_docker_workdir(effective_img, docker_workdir)
+    overlay = image_has_baked_repo(effective_img, mount_dir)
     cfg = SandboxConfig(
         mode="docker",
         docker_image=effective_img,
@@ -274,6 +276,7 @@ def _build_eval_sandbox(
         pids_limit=512,
         readonly_rootfs=False,
         mount_dir=mount_dir,
+        overlay_patch_mode=overlay,
     )
     return create_sandbox(workspace, cfg)
 
@@ -308,11 +311,15 @@ async def run_single_eval(
     docker_image_override: str | None = None,
 ) -> TaskRunMetrics:
     started = time.perf_counter()
+    effective_img = docker_image_override or task.docker_image
+    resolved_wd = _resolve_docker_workdir(effective_img, docker_workdir)
     with prepare_task_workspace(
         task,
         config_name=cfg.name,
         repo_cache_dir=repo_cache_dir,
         isolation_mode=isolation_mode,
+        docker_image=effective_img if (use_task_docker and not simulate) else None,
+        docker_workdir=resolved_wd,
     ) as workspace:
         registry: ProviderRegistry
         run_model = model

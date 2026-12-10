@@ -21,6 +21,86 @@ from .tasks import EvalTask
 IsolationMode = Literal["archive", "worktree"]
 
 _DIFF_PATH_RE = re.compile(r"^(?:---|\+\+\+)\s+[ab]/(.+)$", re.MULTILINE)
+_BAKED_REPO_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def image_has_baked_repo(docker_image: str | None, docker_workdir: str) -> bool:
+    """
+    Return True if `docker_image` exists locally and already contains a git repository at
+    `docker_workdir` (e.g. official SWE-bench Pro / FeatureBench images with pre-installed
+    `node_modules`, git submodules, or compiled artifacts inside `/app` or `/testbed`).
+    """
+    if not docker_image:
+        return False
+    key = (docker_image, docker_workdir)
+    cached = _BAKED_REPO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        inspect = subprocess.run(
+            ["docker", "image", "inspect", docker_image],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+        if inspect.returncode != 0:
+            _BAKED_REPO_CACHE[key] = False
+            return False
+        probe = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                docker_image,
+                "sh",
+                "-c",
+                f"test -d '{docker_workdir}/.git'",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20.0,
+            check=False,
+        )
+        result = probe.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        result = False
+    _BAKED_REPO_CACHE[key] = result
+    return result
+
+
+def _archive_from_docker_image(
+    docker_image: str,
+    docker_workdir: str,
+    base_commit: str,
+) -> bytes | None:
+    """Export `base_commit` snapshot directly from a local Docker image (offline, zero git history)."""
+    try:
+        proc = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                docker_image,
+                "git",
+                "-C",
+                docker_workdir,
+                "archive",
+                "--format=tar",
+                base_commit,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=120.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None
 
 
 def _force_remove_readonly(func, path: str, _exc: BaseException) -> None:
@@ -123,6 +203,7 @@ def _init_clean_git_repo(workspace: Path) -> None:
     _run_git(["config", "core.autocrlf", "false"], cwd=workspace)
     _run_git(["add", "-A"], cwd=workspace)
     _run_git(["commit", "-q", "--allow-empty", "-m", "base"], cwd=workspace)
+    _run_git(["tag", "-f", "stratum_base"], cwd=workspace)
 
 
 def apply_patch(workspace: Path, patch_text: str, *, reverse: bool = False) -> tuple[bool, str]:
@@ -180,10 +261,23 @@ def apply_post_test_patch(
 
 
 def extract_model_patch(workspace: Path) -> str:
-    """Capture the agent's full unified diff against the base commit (including new untracked files)."""
+    """Capture the agent's full unified diff against HEAD (including new untracked files)."""
+    return _extract_diff_against(workspace, "HEAD")
+
+
+def extract_base_overlay_patch(workspace: Path) -> str:
+    """Capture full diff against initial `stratum_base` (or HEAD) for container overlay execution."""
     if not (workspace / ".git").exists():
         return ""
-    # Mark untracked non-ignored files with intent-to-add so they appear in `git diff HEAD`
+    has_base = _run_git(["rev-parse", "--verify", "--quiet", "stratum_base"], cwd=workspace, check=False)
+    ref = "stratum_base" if has_base.returncode == 0 else "HEAD"
+    return _extract_diff_against(workspace, ref)
+
+
+def _extract_diff_against(workspace: Path, ref: str) -> str:
+    if not (workspace / ".git").exists():
+        return ""
+    # Mark untracked non-ignored files with intent-to-add so they appear in `git diff`
     untracked = _run_git(["ls-files", "--others", "--exclude-standard"], cwd=workspace, check=False)
     files = [
         line.strip()
@@ -192,8 +286,8 @@ def extract_model_patch(workspace: Path) -> str:
     ]
     if files:
         _run_git(["add", "-N", "--", *files], cwd=workspace, check=False)
-    diff = _run_git(["diff", "HEAD"], cwd=workspace, check=False)
-    return diff.stdout.decode("utf-8", errors="replace")
+    diff = _run_git(["diff", ref], cwd=workspace, check=False)
+    return diff.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
 @contextmanager
@@ -203,14 +297,17 @@ def prepare_task_workspace(
     config_name: str = "eval",
     repo_cache_dir: Path | None = None,
     isolation_mode: IsolationMode = "archive",
+    docker_image: str | None = None,
+    docker_workdir: str = "/app",
 ) -> Iterator[Path]:
     """
     Create an isolated workspace for `task` and guarantee cleanup on exit.
 
     For Git/SWE-bench tasks:
     - `isolation_mode="archive"` (default): exports the exact `base_commit` tree via `git archive`
-      and initializes a fresh single-commit repo so the agent physically cannot peek at future
-      commits via `git log` / `git show`.
+      (preferring the local task Docker image when it already contains `<docker_workdir>/.git`,
+      falling back to cached GitHub mirror) and initializes a fresh single-commit repo so the
+      agent physically cannot peek at future commits via `git log` / `git show`.
     - `isolation_mode="worktree"`: attaches a detached `git worktree` directly from the cached repo
       for instant checkout on trusted local benchmarks.
     """
@@ -219,29 +316,45 @@ def prepare_task_workspace(
 
     try:
         if task.git_repo and task.base_commit:
-            cache_dir = repo_cache_dir or (Path.cwd() / ".stratum" / "eval_repos")
-            source_repo = ensure_cached_repo(
-                task.git_repo,
-                base_commit=task.base_commit,
-                repo_cache_dir=cache_dir,
-            )
-            if isolation_mode == "worktree":
-                worktree_source = source_repo
-                # git worktree add requires a non-existent or empty directory
-                tmp_root.rmdir()
-                _run_git(
-                    ["worktree", "add", "--detach", str(tmp_root), task.base_commit],
-                    cwd=source_repo,
+            effective_img = docker_image or task.docker_image
+            archive_bytes: bytes | None = None
+            if (
+                isolation_mode == "archive"
+                and effective_img
+                and image_has_baked_repo(effective_img, docker_workdir)
+            ):
+                archive_bytes = _archive_from_docker_image(
+                    effective_img, docker_workdir, task.base_commit
                 )
-            else:
-                archive = _run_git(
-                    ["archive", "--format=tar", task.base_commit],
-                    cwd=source_repo,
-                    timeout=180.0,
-                )
-                with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
+
+            if archive_bytes is not None:
+                with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
                     tf.extractall(path=tmp_root, filter="data")
                 _init_clean_git_repo(tmp_root)
+            else:
+                cache_dir = repo_cache_dir or (Path.cwd() / ".stratum" / "eval_repos")
+                source_repo = ensure_cached_repo(
+                    task.git_repo,
+                    base_commit=task.base_commit,
+                    repo_cache_dir=cache_dir,
+                )
+                if isolation_mode == "worktree":
+                    worktree_source = source_repo
+                    # git worktree add requires a non-existent or empty directory
+                    tmp_root.rmdir()
+                    _run_git(
+                        ["worktree", "add", "--detach", str(tmp_root), task.base_commit],
+                        cwd=source_repo,
+                    )
+                else:
+                    archive = _run_git(
+                        ["archive", "--format=tar", task.base_commit],
+                        cwd=source_repo,
+                        timeout=180.0,
+                    )
+                    with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
+                        tf.extractall(path=tmp_root, filter="data")
+                    _init_clean_git_repo(tmp_root)
 
             if task.setup_patch:
                 ok, err = apply_patch(tmp_root, task.setup_patch)
@@ -285,26 +398,61 @@ def verify_workspace(
     docker_image: str | None = None,
     docker_workdir: str = "/testbed",
     timeout_sec: float = 120.0,
+    overlay_patch: bool | None = None,
 ) -> tuple[bool, str]:
     """
     Run task verification command locally (via current venv pytest) or inside `docker_image`.
+    When `docker_image` has a baked-in repo at `docker_workdir` (auto-detected unless
+    `overlay_patch` is explicitly passed), overlays only the workspace diff onto the container's
+    repo so pre-installed `node_modules`, git submodules, and build caches stay intact.
     Returns `(passed, combined_output_tail)`.
     """
     if docker_image:
-        cmd = [
-            "docker",
-            "run",
-            "--rm",
-            "--network=none",
-            "-v",
-            f"{workspace.resolve()}:{docker_workdir}:rw",
-            "-w",
-            docker_workdir,
-            docker_image,
-            "sh",
-            "-lc",
-            command,
-        ]
+        use_overlay = (
+            overlay_patch
+            if overlay_patch is not None
+            else image_has_baked_repo(docker_image, docker_workdir)
+        )
+        if use_overlay:
+            overlay_dir = (workspace / ".stratum").resolve()
+            overlay_dir.mkdir(parents=True, exist_ok=True)
+            patch_text = extract_base_overlay_patch(workspace)
+            (overlay_dir / "_verify.patch").write_text(patch_text, encoding="utf-8", newline="\n")
+            wrapped = (
+                "if [ -s /tmp/.stratum_overlay/_verify.patch ]; then "
+                "git apply --whitespace=nowarn /tmp/.stratum_overlay/_verify.patch || "
+                "git apply --ignore-whitespace --whitespace=nowarn /tmp/.stratum_overlay/_verify.patch; "
+                f"fi && ({command})"
+            )
+            cmd = [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                "-v",
+                f"{overlay_dir}:/tmp/.stratum_overlay:ro",
+                "-w",
+                docker_workdir,
+                docker_image,
+                "sh",
+                "-c",
+                wrapped,
+            ]
+        else:
+            cmd = [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                "-v",
+                f"{workspace.resolve()}:{docker_workdir}:rw",
+                "-w",
+                docker_workdir,
+                docker_image,
+                "sh",
+                "-c",
+                command,
+            ]
     else:
         parts = command.split()
         cmd = [sys.executable, "-m", "pytest", *parts[1:]] if parts and parts[0] == "pytest" else parts
