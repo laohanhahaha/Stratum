@@ -8,7 +8,11 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from stratum.agent.types import AgentToolResult
-from stratum.codeintel.diagnostics import format_diagnostics, run_post_edit_diagnostics
+from stratum.codeintel.diagnostics import (
+    compute_changed_lines,
+    format_diagnostics,
+    run_post_edit_diagnostics,
+)
 
 from .base import resolve_path, sha256_text, truncate_output
 
@@ -84,7 +88,13 @@ class EditTool:
         body = f"Edited {rel_path} ({occurrences if replace_all else 1} replacement):\n{diff_text}"
         diag_count = 0
         if self.enable_diagnostics:
-            diags = await run_post_edit_diagnostics(self.cwd, abs_path, rel_path)
+            changed = compute_changed_lines(original, updated)
+            diags = await run_post_edit_diagnostics(
+                self.cwd,
+                abs_path,
+                rel_path,
+                changed_lines=changed,
+            )
             diag_count = len(diags)
             if diags:
                 body = f"{body}\n{format_diagnostics(diags)}"

@@ -322,9 +322,17 @@ def _extract_test_cmd(item: dict[str, Any], fail_to_pass: tuple[str, ...]) -> st
         if cleaned:
             return " && ".join(cleaned)
 
+    lang = str(item.get("repo_language") or item.get("language") or "").strip().lower()
     selected_files = _parse_string_list(item.get("selected_test_files_to_run"))
     if selected_files and all(f.endswith(".py") for f in selected_files):
         return "pytest -q " + " ".join(selected_files[:12])
+
+    if lang in ("go", "golang") and fail_to_pass:
+        # Go test names in SWE-bench Pro fail_to_pass (e.g. TestTLSInsecure)
+        pattern = "|".join(t.split("::")[-1].strip() for t in fail_to_pass[:20] if t.strip())
+        if pattern:
+            return f"go test -v -run '^({pattern})$' ./..."
+        return "go test ./..."
 
     return _infer_swebench_verify_command(fail_to_pass)
 

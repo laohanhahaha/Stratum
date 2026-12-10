@@ -16,7 +16,16 @@ from stratum.agent.multi_agent import (
 )
 from stratum.agent.runtime import AgentSession
 from stratum.agent.types import AgentToolResult
-from stratum.ai.types import ModelSpec
+from stratum.ai.types import CacheBreakpoint, ModelSpec, SystemBlock
+
+MULTI_AGENT_COORDINATOR_GUIDANCE = (
+    "Multi-Agent Delegation Policy:\n"
+    "- For small localized edits (1-2 known files), inspect and edit directly without delegation overhead.\n"
+    "- For broad or cross-module exploration (3+ unfamiliar files, tracing callers across packages, or "
+    "inspecting large modules/tests), FIRST delegate read-only scouting via `delegate_parallel` or "
+    "`delegate_task(role='explorer')` so exploratory file-read noise stays isolated from your main prompt cache.\n"
+    "- After complex multi-file edits, you may delegate independent verification to `delegate_task(role='reviewer')`."
+)
 
 
 def _format_record(rec: SubagentRunRecord) -> str:
@@ -179,6 +188,7 @@ def attach_multi_agent(
     model_override: ModelSpec | None = None,
     role_models: Mapping[SubagentRole, ModelSpec] | None = None,
     auto_heterogeneous_routing: bool = False,
+    inject_guidance: bool = True,
 ) -> SubagentOrchestrator:
     """Attach a SubagentOrchestrator and register delegate_task / delegate_parallel on `agent`."""
     orchestrator = SubagentOrchestrator(
@@ -190,4 +200,12 @@ def attach_multi_agent(
         auto_heterogeneous_routing=auto_heterogeneous_routing,
     )
     agent.tools.extend([DelegateTaskTool(orchestrator), DelegateParallelTool(orchestrator)])
+    if inject_guidance and MULTI_AGENT_COORDINATOR_GUIDANCE not in agent.static_system_prompt:
+        agent.static_system_prompt = f"{agent.static_system_prompt}\n\n{MULTI_AGENT_COORDINATOR_GUIDANCE}"
+        agent.system_blocks = [
+            SystemBlock(
+                text=agent.static_system_prompt,
+                cache_breakpoint=CacheBreakpoint(zone="static_prefix", ttl="short"),
+            )
+        ]
     return orchestrator

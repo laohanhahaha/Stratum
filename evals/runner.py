@@ -238,6 +238,15 @@ def _classify_failure(
     return "test_failed"
 
 
+def _resolve_docker_workdir(docker_image: str | None, requested: str) -> str:
+    """Resolve container mount/workdir: 'auto' selects /app for SWE-bench Pro and /testbed otherwise."""
+    if requested != "auto":
+        return requested
+    if docker_image and "swe-bench_pro" in docker_image.lower():
+        return "/app"
+    return "/testbed"
+
+
 def _build_eval_sandbox(
     workspace: Path,
     task: EvalTask,
@@ -255,6 +264,7 @@ def _build_eval_sandbox(
     effective_img = docker_image_override or task.docker_image
     if simulate or not use_task_docker or not effective_img:
         return None
+    mount_dir = _resolve_docker_workdir(effective_img, docker_workdir)
     cfg = SandboxConfig(
         mode="docker",
         docker_image=effective_img,
@@ -263,7 +273,7 @@ def _build_eval_sandbox(
         cpu_limit="2.0",
         pids_limit=512,
         readonly_rootfs=False,
-        mount_dir=docker_workdir,
+        mount_dir=mount_dir,
     )
     return create_sandbox(workspace, cfg)
 
@@ -293,7 +303,7 @@ async def run_single_eval(
     isolation_mode: IsolationMode = "archive",
     scout_model: ModelSpec | None = None,
     use_task_docker: bool = True,
-    docker_workdir: str = "/testbed",
+    docker_workdir: str = "auto",
     docker_memory: str = "4g",
     docker_image_override: str | None = None,
 ) -> TaskRunMetrics:
@@ -350,12 +360,14 @@ async def run_single_eval(
             registry = DEFAULT_REGISTRY
 
         session_mgr = SessionManager.in_memory(str(workspace))
+        effective_img = docker_image_override or task.docker_image
+        resolved_workdir = _resolve_docker_workdir(effective_img, docker_workdir)
         task_sandbox = _build_eval_sandbox(
             workspace,
             task,
             simulate=simulate,
             use_task_docker=use_task_docker,
-            docker_workdir=docker_workdir,
+            docker_workdir=resolved_workdir,
             docker_memory=docker_memory,
             docker_image_override=docker_image_override,
         )
@@ -370,7 +382,7 @@ async def run_single_eval(
             model=run_model,
             session=session_mgr,
             tools=tools,
-            system_prompt=_system_prompt_for_eval(task_sandbox, docker_workdir),
+            system_prompt=_system_prompt_for_eval(task_sandbox, resolved_workdir),
             registry=registry,
             api_key=api_key,
             cache_retention=cfg.prefix_config.cache_retention,
@@ -431,15 +443,17 @@ async def run_single_eval(
                 error_str = f"Failed to apply post-stage test_patch: {patch_err}"
 
         if test_patch_ok:
-            effective_img = docker_image_override or task.docker_image
             verify_docker_img = effective_img if (use_task_docker and not simulate) else None
-            verify_cmd = f"PYTHONPATH={docker_workdir} {task.verify_command}" if verify_docker_img else task.verify_command
+            if verify_docker_img and task.verify_command.startswith("pytest"):
+                verify_cmd = f"PYTHONPATH={resolved_workdir}/lib:{resolved_workdir}/src:{resolved_workdir} {task.verify_command}"
+            else:
+                verify_cmd = task.verify_command
             passed, _verify_out = await asyncio.to_thread(
                 verify_workspace,
                 workspace,
                 verify_cmd,
                 docker_image=verify_docker_img,
-                docker_workdir=docker_workdir,
+                docker_workdir=resolved_workdir,
             )
         else:
             passed = False
@@ -514,7 +528,7 @@ async def run_ablation_suite(
     scout_model: ModelSpec | None = None,
     predictions_out: Path | None = None,
     use_task_docker: bool = True,
-    docker_workdir: str = "/testbed",
+    docker_workdir: str = "auto",
     docker_memory: str = "4g",
     docker_image_override: str | None = None,
 ) -> list[TaskRunMetrics]:
@@ -617,8 +631,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--docker-workdir",
-        default="/testbed",
-        help="Container mount/workdir path for task DockerSandbox and verification (default /testbed)",
+        default="auto",
+        help="Container mount/workdir path ('auto' uses /app for SWE-bench Pro and /testbed for FeatureBench)",
     )
     parser.add_argument(
         "--docker-memory",

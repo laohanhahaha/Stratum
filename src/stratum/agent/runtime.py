@@ -187,7 +187,12 @@ class AgentSession:
             self.plan_tracker.approved = True
         return self.plan_mode
 
-    def _ensure_frozen_repo_map(self, *, force_refresh: bool = False) -> list[str]:
+    def _ensure_frozen_repo_map(
+        self,
+        *,
+        force_refresh: bool = False,
+        query_hints: Sequence[str] = (),
+    ) -> list[str]:
         """
         Compute the opening RepoMap once at session startup and keep Zone B byte-stable
         across the session (Prefix Freeze). Updated focus-weighted maps are injected
@@ -198,9 +203,25 @@ class AgentSession:
         if self._frozen_repo_map is None or force_refresh:
             cwd = Path(self.session.header.cwd)
             if cwd.exists():
-                tracker = FileVersionTracker.from_branch(self.session.get_branch())
+                branch = self.session.get_branch()
+                tracker = FileVersionTracker.from_branch(branch)
                 focus = tracker.read_paths()
-                res = build_repo_map(cwd, max_tokens=self.repo_map_max_tokens, focus_files=focus)
+                hints = list(query_hints)
+                if not hints:
+                    for entry in branch:
+                        if (
+                            isinstance(entry, MessageEntry)
+                            and isinstance(entry.message, UserMessage)
+                            and entry.message.text.strip()
+                        ):
+                            hints.append(entry.message.text)
+                            break
+                res = build_repo_map(
+                    cwd,
+                    max_tokens=self.repo_map_max_tokens,
+                    focus_files=focus,
+                    query_hints=hints,
+                )
                 self._frozen_repo_map = res.text
         return [self._frozen_repo_map] if self._frozen_repo_map else []
 
@@ -212,11 +233,21 @@ class AgentSession:
         self.model = model
         self.session.append_model_change(provider=model.provider, model_id=model.model_id)
 
-    def _zone_b_blocks(self, *, force_refresh_repo_map: bool = False) -> list[str]:
+    def _zone_b_blocks(
+        self,
+        *,
+        force_refresh_repo_map: bool = False,
+        query_hints: Sequence[str] = (),
+    ) -> list[str]:
         blocks: list[str] = []
         if self._frozen_skill_catalog:
             blocks.append(self._frozen_skill_catalog)
-        blocks.extend(self._ensure_frozen_repo_map(force_refresh=force_refresh_repo_map))
+        blocks.extend(
+            self._ensure_frozen_repo_map(
+                force_refresh=force_refresh_repo_map,
+                query_hints=query_hints,
+            )
+        )
         return blocks
 
     def _effective_system_blocks(self) -> list[SystemBlock]:
@@ -227,7 +258,12 @@ class AgentSession:
         return blocks
 
     def _build_default_request(self, messages: list[LLMMessage], cfg: AgentLoopConfig) -> LLMRequest:
-        semi_static = self._zone_b_blocks(force_refresh_repo_map=False)
+        hints = (
+            [m.text for m in messages[:2] if isinstance(m, UserMessage) and m.text.strip()]
+            if self._frozen_repo_map is None
+            else []
+        )
+        semi_static = self._zone_b_blocks(force_refresh_repo_map=False, query_hints=hints)
         return build_cache_aware_request(
             model=cfg.model,
             static_system_prompt=self.static_system_prompt,

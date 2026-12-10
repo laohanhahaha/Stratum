@@ -13,7 +13,12 @@ from .ast_parser import (
     parse_source_file,
     supported_languages,
 )
-from .diagnostics import DiagnosticItem, format_diagnostics, run_post_edit_diagnostics
+from .diagnostics import (
+    DiagnosticItem,
+    compute_changed_lines,
+    format_diagnostics,
+    run_post_edit_diagnostics,
+)
 from .repo_map import (
     RankedFileEntry,
     RepoMapResult,
@@ -36,6 +41,7 @@ __all__ = [
     "SymbolRef",
     "build_repo_map",
     "check_syntax_errors",
+    "compute_changed_lines",
     "detect_language",
     "find_symbol_references",
     "format_diagnostics",

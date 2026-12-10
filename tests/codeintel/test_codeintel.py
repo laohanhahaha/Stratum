@@ -244,3 +244,71 @@ async def test_polyglot_repomap_and_multilanguage_post_edit_diagnostics(tmp_path
     assert not bad_go.is_error
     assert "<diagnostics>" in bad_go.content[0].text
     assert "tree-sitter-go" in bad_go.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_diff_scoped_diagnostics_ignores_legacy_lint_but_catches_new_errors(tmp_path: Path) -> None:
+    legacy = (
+        "import os\n"  # pre-existing F401 unused import on line 1
+        "import sys\n\n"  # pre-existing F401 on line 2
+        + "\n".join(f"CONST_{i} = {i}" for i in range(12))
+        + "\n\ndef compute(x: int) -> int:\n    return x + 1\n"
+    )
+    (tmp_path / "legacy.py").write_text(legacy, encoding="utf-8")
+    tools = {t.name: t for t in create_default_tools(tmp_path, include_semantic=True, enable_diagnostics=True)}
+
+    # Clean edit far from legacy unused imports -> zero noisy diagnostics
+    clean_edit = await tools["edit"].execute(
+        {"path": "legacy.py", "old_text": "    return x + 1", "new_text": "    return x + 2"}
+    )
+    assert not clean_edit.is_error
+    assert clean_edit.details["diagnostics_count"] == 0
+    assert "<diagnostics>" not in clean_edit.content[0].text
+
+    # Edit introducing a new undefined name on the edited line -> caught immediately
+    bad_edit = await tools["edit"].execute(
+        {"path": "legacy.py", "old_text": "    return x + 2", "new_text": "    return missing_var + 2"}
+    )
+    assert not bad_edit.is_error
+    assert bad_edit.details["diagnostics_count"] >= 1
+    assert "F821" in bad_edit.content[0].text
+    assert "F401" not in bad_edit.content[0].text
+
+
+def test_large_repo_keyword_prioritized_repomap_and_ast_cache(tmp_path: Path) -> None:
+    # 15 alphabetically earlier unrelated modules
+    for i in range(15):
+        (tmp_path / f"aaa_noise_{i:02d}.py").write_text(
+            f"def noise_{i}() -> int:\n    return {i}\n",
+            encoding="utf-8",
+        )
+    # Target module deep in alphabetically late directory (would be missed by naive max_files=5)
+    target_dir = tmp_path / "zzz_polys" / "matrices"
+    target_dir.mkdir(parents=True)
+    (target_dir / "domainmatrix.py").write_text(
+        "class DomainMatrix:\n    def nullspace(self) -> list[int]:\n        return []\n",
+        encoding="utf-8",
+    )
+
+    rmap = build_repo_map(
+        tmp_path,
+        max_tokens=800,
+        max_files=5,
+        query_hints=["Implement DomainMatrix nullspace in zzz_polys/matrices"],
+    )
+    assert rmap.files_indexed == 5
+    assert rmap.ranked_files[0].path == "zzz_polys/matrices/domainmatrix.py"
+    assert "DomainMatrix" in rmap.text
+
+    # Re-indexing unchanged files hits the mtime/size AST parse cache
+    from stratum.codeintel import repo_map as rm_mod
+
+    cache_before = len(rm_mod._PARSE_CACHE)
+    rmap2 = build_repo_map(
+        tmp_path,
+        max_tokens=800,
+        max_files=5,
+        query_hints=["Implement DomainMatrix nullspace in zzz_polys/matrices"],
+    )
+    assert rmap2.text == rmap.text
+    assert len(rm_mod._PARSE_CACHE) == cache_before

@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from stratum.agent.types import AgentToolResult
-from stratum.codeintel.diagnostics import format_diagnostics, run_post_edit_diagnostics
+from stratum.codeintel.diagnostics import (
+    compute_changed_lines,
+    format_diagnostics,
+    run_post_edit_diagnostics,
+)
 
 from .base import resolve_path, sha256_text
 
@@ -42,6 +46,12 @@ class WriteTool:
 
         content = str(args["content"])
         abs_path, rel_path = resolve_path(self.cwd, raw_path)
+        original: str | None = None
+        if abs_path.exists():
+            try:
+                original = abs_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                original = None
         abs_path.parent.mkdir(parents=True, exist_ok=True)
         abs_path.write_text(content, encoding="utf-8")
 
@@ -50,7 +60,13 @@ class WriteTool:
         summary = f"Wrote {rel_path} ({line_count} lines, {byte_count} bytes)."
         diag_count = 0
         if self.enable_diagnostics:
-            diags = await run_post_edit_diagnostics(self.cwd, abs_path, rel_path)
+            changed = compute_changed_lines(original, content) if original is not None else None
+            diags = await run_post_edit_diagnostics(
+                self.cwd,
+                abs_path,
+                rel_path,
+                changed_lines=changed,
+            )
             diag_count = len(diags)
             if diags:
                 summary = f"{summary}\n\n{format_diagnostics(diags)}"

@@ -3,13 +3,42 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import shutil
 import sys
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
 from .ast_parser import check_syntax_errors, detect_language
+
+
+def compute_changed_lines(
+    original: str,
+    updated: str,
+    *,
+    context_margin: int = 1,
+) -> set[int]:
+    """
+    Return 1-indexed line numbers in `updated` touched by replace/insert hunks relative to
+    `original` (expanded by `context_margin` lines to catch adjacent import/indent errors).
+    """
+    orig_lines = original.splitlines()
+    new_lines = updated.splitlines()
+    max_line = len(new_lines)
+    if max_line == 0:
+        return set()
+
+    changed: set[int] = set()
+    sm = difflib.SequenceMatcher(a=orig_lines, b=new_lines)
+    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        start = max(1, j1 + 1 - context_margin)
+        end = min(max_line, max(j2, j1 + 1) + context_margin)
+        changed.update(range(start, end + 1))
+    return changed
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,8 +60,19 @@ def _find_ruff_binary() -> str | None:
     return shutil.which("ruff")
 
 
-async def run_post_edit_diagnostics(cwd: Path, abs_path: Path, rel_path: str) -> list[DiagnosticItem]:
-    """Run fast syntax and static lint checks on an edited source file (multi-language)."""
+async def run_post_edit_diagnostics(
+    cwd: Path,
+    abs_path: Path,
+    rel_path: str,
+    *,
+    changed_lines: AbstractSet[int] | None = None,
+) -> list[DiagnosticItem]:
+    """
+    Run fast syntax and static lint checks on an edited source file (multi-language).
+    Syntax errors are ALWAYS reported; when `changed_lines` is provided (diff-scoped mode),
+    ruff lint findings are filtered to lines touched by the edit so pre-existing legacy debt
+    never distracts the agent.
+    """
     if not abs_path.exists():
         return []
 
@@ -100,18 +140,23 @@ async def run_post_edit_diagnostics(cwd: Path, abs_path: Path, rel_path: str) ->
         if raw:
             items = json.loads(raw)
             if isinstance(items, list):
-                for item in items[:15]:
+                for item in items:
                     loc = item.get("location") or {}
+                    row = int(loc.get("row", 1))
+                    if changed_lines is not None and row not in changed_lines:
+                        continue
                     diagnostics.append(
                         DiagnosticItem(
                             path=rel_path,
-                            line=int(loc.get("row", 1)),
+                            line=row,
                             col=int(loc.get("column", 1)),
                             code=str(item.get("code") or "RUFF"),
                             message=str(item.get("message") or ""),
                             source="ruff",
                         )
                     )
+                    if len(diagnostics) >= 15:
+                        break
     except Exception:
         pass
 

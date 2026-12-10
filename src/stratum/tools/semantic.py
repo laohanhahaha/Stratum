@@ -32,6 +32,11 @@ class RepoMapTool:
                 "items": {"type": "string"},
                 "description": "Optional relative file paths to boost in Personalized PageRank.",
             },
+            "query_hints": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional symbol/module keywords to prioritize when scanning large repositories.",
+            },
         },
     }
 
@@ -47,7 +52,14 @@ class RepoMapTool:
         max_tokens = int(args.get("max_tokens") or 1500)
         raw_focus = args.get("focus_files")
         focus_files = [str(p) for p in raw_focus] if isinstance(raw_focus, list) else []
-        res = build_repo_map(self.cwd, max_tokens=max_tokens, focus_files=focus_files)
+        raw_hints = args.get("query_hints")
+        query_hints = [str(h) for h in raw_hints] if isinstance(raw_hints, list) else []
+        res = build_repo_map(
+            self.cwd,
+            max_tokens=max_tokens,
+            focus_files=focus_files,
+            query_hints=query_hints,
+        )
         return AgentToolResult.text(
             res.text,
             details={

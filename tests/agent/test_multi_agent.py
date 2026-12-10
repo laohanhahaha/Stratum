@@ -86,9 +86,11 @@ async def test_subagent_least_privilege_and_recursion_guard(tmp_path: Path) -> N
     parent, _ = _make_parent_agent(tmp_path, _handler)
     orch = attach_multi_agent(parent)
 
-    # Parent has delegation tools
+    # Parent has delegation tools and explicit delegation guidance in Zone A static prompt
     parent_names = {t.name for t in parent.tools}
     assert DELEGATION_TOOL_NAMES.issubset(parent_names)
+    assert "Multi-Agent Delegation Policy" in parent.static_system_prompt
+    assert "delegate_parallel" in parent.system_blocks[0].text
 
     # Run all three roles
     await orch.run_task(SubagentTaskSpec(role="explorer", task="Scout files"))
