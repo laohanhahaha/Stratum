@@ -1,0 +1,29 @@
+{
+  "mode": "live-api",
+  "model": "deepseek/deepseek-flash",
+  "runs": [
+    {
+      "task_id": "mwaskom__seaborn.7001ebe7.test_algorithms.1f0181c2.lv1",
+      "config_name": "cache_aware_full",
+      "passed": true,
+      "turns": 30,
+      "tool_calls": 32,
+      "peak_prompt_tokens": 36078,
+      "total_prompt_tokens": 650286,
+      "cache_read_tokens": 634496,
+      "cache_hit_rate": 0.9757183762221545,
+      "missed_tokens": 0,
+      "missed_cost_usd": 0.0,
+      "epoch_collapses": 0,
+      "compactions": 0,
+      "total_cost_usd": 0.015064787999999997,
+      "duration_sec": 317.40800880000097,
+      "error": null,
+      "failure_category": "none",
+      "unexpected_missed_tokens": 0,
+      "subagent_runs": 0,
+      "subagent_tokens": 0,
+      "subagent_cost_usd": 0.0
+    }
+  ]
+}

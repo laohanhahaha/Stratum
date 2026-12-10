@@ -1,0 +1,211 @@
+[
+  {
+    "id": "httpx_header_case_folding",
+    "title": "Case-insensitive HTTP multi-value Headers mutation & merge (inspired by httpx/werkzeug)",
+    "tags": [
+      "httpx",
+      "http",
+      "multi-file"
+    ],
+    "prompt": "Tests in tests/test_headers.py are failing. HTTP headers must be matched case-insensitively, preserve insertion order, support multiple values via add()/get_list(), and update() must replace existing keys case-insensitively without leaving duplicate casing variants. Fix the bug.",
+    "verify_command": "pytest -q",
+    "files": {
+      "netlib/__init__.py": "",
+      "netlib/types.py": "from dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass HeaderPair:\n    name: str\n    value: str\n",
+      "netlib/normalize.py": "def normalize_header_name(name: str) -> str:\n    return name.strip().lower()\n\ndef format_header_line(name: str, value: str) -> str:\n    return f'{name}: {value}'\n",
+      "netlib/headers.py": "from netlib.normalize import normalize_header_name\nfrom netlib.types import HeaderPair\n\nclass Headers:\n    def __init__(self, initial: dict[str, str] | list[tuple[str, str]] | None = None) -> None:\n        self._items: list[HeaderPair] = []\n        if isinstance(initial, dict):\n            for k, v in initial.items():\n                self.add(k, v)\n        elif initial is not None:\n            for k, v in initial:\n                self.add(k, v)\n\n    def add(self, name: str, value: str) -> None:\n        self._items.append(HeaderPair(name=name, value=value))\n\n    def set(self, name: str, value: str) -> None:\n        self._items = [p for p in self._items if p.name != name]\n        self._items.append(HeaderPair(name=name, value=value))\n\n    def get(self, name: str, default: str | None = None) -> str | None:\n        values = self.get_list(name)\n        return ', '.join(values) if values else default\n\n    def get_list(self, name: str) -> list[str]:\n        target = normalize_header_name(name)\n        return [p.value for p in self._items if normalize_header_name(p.name) == target]\n\n    def update(self, other: dict[str, str]) -> None:\n        for k, v in other.items():\n            self.set(k, v)\n\n    def raw_items(self) -> list[tuple[str, str]]:\n        return [(p.name, p.value) for p in self._items]\n",
+      "netlib/client.py": "from netlib.headers import Headers\n\ndef build_request_headers(defaults: dict[str, str], overrides: dict[str, str]) -> Headers:\n    hdrs = Headers(defaults)\n    hdrs.update(overrides)\n    return hdrs\n",
+      "tests/test_headers.py": "from netlib.client import build_request_headers\nfrom netlib.headers import Headers\n\ndef test_case_insensitive_override_replaces_old_casing() -> None:\n    hdrs = build_request_headers(\n        {'Content-Type': 'text/plain', 'X-Trace': '1'},\n        {'content-type': 'application/json'},\n    )\n    assert hdrs.get('CONTENT-TYPE') == 'application/json'\n    assert hdrs.get_list('content-type') == ['application/json']\n    assert len(hdrs.raw_items()) == 2\n\ndef test_multi_value_headers_folded_on_get() -> None:\n    hdrs = Headers([('Set-Cookie', 'a=1'), ('set-cookie', 'b=2')])\n    assert hdrs.get_list('Set-Cookie') == ['a=1', 'b=2']\n    assert hdrs.get('SET-COOKIE') == 'a=1, b=2'\n"
+    }
+  },
+  {
+    "id": "packaging_pep440_prerelease",
+    "title": "PEP 440 version comparison sorts pre-releases after final release (inspired by packaging)",
+    "tags": [
+      "packaging",
+      "semver",
+      "parsing"
+    ],
+    "prompt": "Tests in tests/test_version.py fail: version comparison treats '1.0.0a1' / '1.0.0rc1' as newer than final '1.0.0', and doesn't order alpha < beta < rc < final properly. Fix version parsing/comparison.",
+    "verify_command": "pytest -q",
+    "files": {
+      "verpkg/__init__.py": "",
+      "verpkg/exceptions.py": "class InvalidVersionError(ValueError):\n    pass\n",
+      "verpkg/parser.py": "import re\nfrom verpkg.exceptions import InvalidVersionError\n\nVERSION_RE = re.compile(r'^(\\d+)\\.(\\d+)\\.(\\d+)(?:(a|b|rc)(\\d+))?$')\n\ndef parse_parts(raw: str) -> tuple[int, int, int, str | None, int | None]:\n    m = VERSION_RE.match(raw.strip())\n    if not m:\n        raise InvalidVersionError(f'Invalid version: {raw!r}')\n    pre_tag = m.group(4)\n    pre_num = int(m.group(5)) if m.group(5) is not None else None\n    return int(m.group(1)), int(m.group(2)), int(m.group(3)), pre_tag, pre_num\n",
+      "verpkg/version.py": "from functools import total_ordering\nfrom verpkg.parser import parse_parts\n\nPRE_ORDER = {'a': 0, 'b': 1, 'rc': 2}\n\n@total_ordering\nclass Version:\n    def __init__(self, raw: str) -> None:\n        self.raw = raw.strip()\n        self.major, self.minor, self.patch, self.pre_tag, self.pre_num = parse_parts(self.raw)\n\n    def sort_key(self) -> tuple[int, int, int, int, int]:\n        if self.pre_tag is None:\n            return (self.major, self.minor, self.patch, 0, 0)\n        return (self.major, self.minor, self.patch, PRE_ORDER[self.pre_tag] + 1, self.pre_num or 0)\n\n    def __eq__(self, other: object) -> bool:\n        if not isinstance(other, Version):\n            return NotImplemented\n        return self.sort_key() == other.sort_key()\n\n    def __lt__(self, other: object) -> bool:\n        if not isinstance(other, Version):\n            return NotImplemented\n        return self.sort_key() < other.sort_key()\n\n    def __repr__(self) -> str:\n        return f'Version({self.raw!r})'\n",
+      "verpkg/resolver.py": "from verpkg.version import Version\n\ndef pick_latest(candidates: list[str], *, include_prereleases: bool = True) -> Version:\n    parsed = [Version(v) for v in candidates]\n    if not include_prereleases:\n        parsed = [v for v in parsed if v.pre_tag is None]\n    return max(parsed)\n",
+      "tests/test_version.py": "from verpkg.resolver import pick_latest\nfrom verpkg.version import Version\n\ndef test_prerelease_sorts_before_final() -> None:\n    versions = [Version('1.0.0'), Version('1.0.0rc1'), Version('1.0.0a2'), Version('1.0.0b1'), Version('1.0.0a1')]\n    ordered = [v.raw for v in sorted(versions)]\n    assert ordered == ['1.0.0a1', '1.0.0a2', '1.0.0b1', '1.0.0rc1', '1.0.0']\n\ndef test_pick_latest_prefers_final_over_rc() -> None:\n    assert pick_latest(['2.0.0rc2', '2.0.0', '1.9.9']).raw == '2.0.0'\n"
+    }
+  },
+  {
+    "id": "starlette_route_precedence",
+    "title": "Static routes shadowed by dynamic path-param routes (inspired by FastAPI/Starlette)",
+    "tags": [
+      "fastapi",
+      "routing",
+      "multi-file"
+    ],
+    "prompt": "Tests in tests/test_router.py fail because registering '/users/{user_id}' before '/users/me' causes '/users/me' to match the dynamic parameter instead of the exact static route. Static segments should have higher precedence than dynamic parameter segments at the same depth.",
+    "verify_command": "pytest -q",
+    "files": {
+      "weblib/__init__.py": "",
+      "weblib/patterns.py": "from dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass RouteMatch:\n    handler: str\n    params: dict[str, str]\n\ndef split_path(path: str) -> list[str]:\n    return [seg for seg in path.strip('/').split('/') if seg]\n\ndef is_param(segment: str) -> bool:\n    return segment.startswith('{') and segment.endswith('}') and len(segment) > 2\n",
+      "weblib/router.py": "from weblib.patterns import RouteMatch, is_param, split_path\n\nclass Router:\n    def __init__(self) -> None:\n        self._routes: list[tuple[list[str], str]] = []\n\n    def add_route(self, path: str, handler: str) -> None:\n        self._routes.append((split_path(path), handler))\n\n    def resolve(self, path: str) -> RouteMatch | None:\n        incoming = split_path(path)\n        for pattern_segs, handler in self._routes:\n            if len(pattern_segs) != len(incoming):\n                continue\n            params: dict[str, str] = {}\n            matched = True\n            for pat, val in zip(pattern_segs, incoming, strict=True):\n                if is_param(pat):\n                    params[pat[1:-1]] = val\n                elif pat != val:\n                    matched = False\n                    break\n            if matched:\n                return RouteMatch(handler=handler, params=params)\n        return None\n",
+      "weblib/app.py": "from weblib.router import Router\n\ndef create_user_router() -> Router:\n    r = Router()\n    r.add_route('/users/{user_id}', 'get_user')\n    r.add_route('/users/me', 'get_current_user')\n    r.add_route('/users/{user_id}/posts/{post_id}', 'get_user_post')\n    r.add_route('/users/{user_id}/posts/latest', 'get_latest_post')\n    return r\n",
+      "tests/test_router.py": "from weblib.app import create_user_router\n\ndef test_static_route_beats_param_route() -> None:\n    router = create_user_router()\n    m = router.resolve('/users/me')\n    assert m is not None\n    assert m.handler == 'get_current_user'\n    assert m.params == {}\n\ndef test_nested_static_beats_nested_param() -> None:\n    router = create_user_router()\n    m = router.resolve('/users/42/posts/latest')\n    assert m is not None\n    assert m.handler == 'get_latest_post'\n    assert m.params == {'user_id': '42'}\n\ndef test_dynamic_route_still_matches_others() -> None:\n    router = create_user_router()\n    m = router.resolve('/users/99')\n    assert m is not None\n    assert m.handler == 'get_user'\n    assert m.params == {'user_id': '99'}\n"
+    }
+  },
+  {
+    "id": "click_cli_option_parsing",
+    "title": "CLI parser mishandles --opt=value with '=' in value and '--' separator (inspired by click)",
+    "tags": [
+      "click",
+      "cli",
+      "parsing"
+    ],
+    "prompt": "Tests in tests/test_cli.py fail: options like '--filter=a=b' lose '=b', and positional arguments starting with '-' after '--' are mistakenly parsed as options. Fix the CLI argument parser.",
+    "verify_command": "pytest -q",
+    "files": {
+      "clilib/__init__.py": "",
+      "clilib/types.py": "from dataclasses import dataclass, field\n\n@dataclass\nclass ParsedArgs:\n    options: dict[str, str | bool] = field(default_factory=dict)\n    positionals: list[str] = field(default_factory=list)\n",
+      "clilib/parser.py": "from clilib.types import ParsedArgs\n\ndef parse_argv(argv: list[str], *, flag_names: set[str] | None = None) -> ParsedArgs:\n    flags = flag_names or set()\n    parsed = ParsedArgs()\n    i = 0\n    while i < len(argv):\n        tok = argv[i]\n        if tok.startswith('--'):\n            body = tok[2:]\n            if '=' in body:\n                parts = body.split('=')\n                parsed.options[parts[0]] = parts[1]\n            elif body in flags:\n                parsed.options[body] = True\n            elif i + 1 < len(argv):\n                parsed.options[body] = argv[i + 1]\n                i += 1\n            else:\n                raise ValueError(f'Missing value for option --{body}')\n        else:\n            parsed.positionals.append(tok)\n        i += 1\n    return parsed\n",
+      "tests/test_cli.py": "from clilib.parser import parse_argv\n\ndef test_option_with_equals_in_value() -> None:\n    res = parse_argv(['--env=FOO=bar=baz', '--verbose'], flag_names={'verbose'})\n    assert res.options['env'] == 'FOO=bar=baz'\n    assert res.options['verbose'] is True\n\ndef test_double_dash_ends_option_parsing() -> None:\n    res = parse_argv(['--verbose', '--', '--not-an-option', '-x'], flag_names={'verbose'})\n    assert res.options == {'verbose': True}\n    assert res.positionals == ['--not-an-option', '-x']\n"
+    }
+  },
+  {
+    "id": "urllib3_retry_after_and_backoff",
+    "title": "HTTP Retry-After parsing and capped exponential backoff (inspired by urllib3)",
+    "tags": [
+      "urllib3",
+      "http",
+      "retry"
+    ],
+    "prompt": "Tests in tests/test_retry.py fail: Retry-After header values with whitespace or negative seconds are mishandled, and exponential backoff is not capped by max_backoff or computed properly on retry #1. Fix it.",
+    "verify_command": "pytest -q",
+    "files": {
+      "retrylib/__init__.py": "",
+      "retrylib/policy.py": "from dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass RetryPolicy:\n    max_retries: int = 4\n    backoff_factor: float = 0.5\n    max_backoff: float = 10.0\n    retry_statuses: frozenset[int] = frozenset({429, 500, 502, 503, 504})\n",
+      "retrylib/backoff.py": "from retrylib.policy import RetryPolicy\n\ndef parse_retry_after(header_value: str | None) -> float | None:\n    if header_value is None:\n        return None\n    try:\n        secs = float(header_value)\n    except ValueError:\n        return None\n    return secs\n\ndef compute_delay(attempt: int, policy: RetryPolicy, *, retry_after: str | None = None) -> float:\n    parsed = parse_retry_after(retry_after)\n    if parsed is not None:\n        return parsed\n    if attempt <= 0:\n        return 0.0\n    return policy.backoff_factor * (2 ** attempt)\n",
+      "tests/test_retry.py": "from retrylib.backoff import compute_delay, parse_retry_after\nfrom retrylib.policy import RetryPolicy\n\ndef test_retry_after_clamps_negative_and_handles_whitespace() -> None:\n    assert parse_retry_after('  3  ') == 3.0\n    assert parse_retry_after('-5') == 0.0\n    assert parse_retry_after('invalid') is None\n\ndef test_exponential_backoff_progression_and_cap() -> None:\n    p = RetryPolicy(backoff_factor=0.5, max_backoff=3.0)\n    # attempt 1 -> 0.5, attempt 2 -> 1.0, attempt 3 -> 2.0, attempt 4 -> capped at 3.0\n    assert compute_delay(1, p) == 0.5\n    assert compute_delay(2, p) == 1.0\n    assert compute_delay(3, p) == 2.0\n    assert compute_delay(4, p) == 3.0\n\ndef test_retry_after_respects_max_backoff() -> None:\n    p = RetryPolicy(max_backoff=5.0)\n    assert compute_delay(1, p, retry_after='30') == 5.0\n"
+    }
+  },
+  {
+    "id": "dateutil_month_end_rollover",
+    "title": "Adding months to Jan 31 raises ValueError instead of clamping to month end (inspired by dateutil)",
+    "tags": [
+      "dateutil",
+      "datetime",
+      "calendar"
+    ],
+    "prompt": "Tests in tests/test_dates.py fail when adding months across shorter months (e.g., Jan 31 + 1 month should yield Feb 28 or Feb 29 on leap years) and when subtracting months across year boundaries. Fix add_months.",
+    "verify_command": "pytest -q",
+    "files": {
+      "datelib/__init__.py": "",
+      "datelib/cal.py": "import calendar\n\ndef days_in_month(year: int, month: int) -> int:\n    return calendar.monthrange(year, month)[1]\n",
+      "datelib/shift.py": "from datetime import date\n\ndef add_months(d: date, months: int) -> date:\n    total_months = (d.year * 12 + (d.month - 1)) + months\n    new_year = total_months // 12\n    new_month = (total_months % 12) + 1\n    return date(new_year, new_month, d.day)\n",
+      "datelib/billing.py": "from datetime import date\nfrom datelib.shift import add_months\n\ndef next_billing_dates(anchor: date, count: int) -> list[date]:\n    return [add_months(anchor, i) for i in range(1, count + 1)]\n",
+      "tests/test_dates.py": "from datetime import date\nfrom datelib.billing import next_billing_dates\nfrom datelib.shift import add_months\n\ndef test_month_end_clamping_non_leap_and_leap() -> None:\n    assert add_months(date(2023, 1, 31), 1) == date(2023, 2, 28)\n    assert add_months(date(2024, 1, 31), 1) == date(2024, 2, 29)\n    assert add_months(date(2024, 3, 31), -1) == date(2024, 2, 29)\n\ndef test_billing_schedule_preserves_anchor_day() -> None:\n    dates = next_billing_dates(date(2023, 1, 31), 3)\n    assert dates == [date(2023, 2, 28), date(2023, 3, 31), date(2023, 4, 30)]\n"
+    }
+  },
+  {
+    "id": "jinja2_html_markup_double_escape",
+    "title": "HTML template auto-escaping double-escapes already-safe Markup values (inspired by Jinja2/MarkupSafe)",
+    "tags": [
+      "jinja2",
+      "escaping",
+      "security"
+    ],
+    "prompt": "Tests in tests/test_escape.py fail: SafeMarkup instances are double-escaped when rendered into HTML templates, while raw strings containing quotes/tags must still be escaped properly. Fix the renderer.",
+    "verify_command": "pytest -q",
+    "files": {
+      "tmpl/__init__.py": "",
+      "tmpl/markup.py": "class SafeMarkup(str):\n    pass\n\ndef escape_html(value: object) -> SafeMarkup:\n    s = str(value)\n    s = (\n        s.replace('&', '&amp;')\n        .replace('<', '&lt;')\n        .replace('>', '&gt;')\n        .replace('\"', '&quot;')\n        .replace(\"'\", '&#x27;')\n    )\n    return SafeMarkup(s)\n",
+      "tmpl/render.py": "import re\nfrom typing import Any\nfrom tmpl.markup import SafeMarkup, escape_html\n\nVAR_RE = re.compile(r'\\{\\{\\s*(\\w+)\\s*\\}\\}')\n\ndef render_template(source: str, context: dict[str, Any]) -> SafeMarkup:\n    def _replace(match: re.Match[str]) -> str:\n        key = match.group(1)\n        if key not in context:\n            return ''\n        return str(escape_html(context[key]))\n    return SafeMarkup(VAR_RE.sub(_replace, source))\n",
+      "tests/test_escape.py": "from tmpl.markup import SafeMarkup, escape_html\nfrom tmpl.render import render_template\n\ndef test_raw_string_is_escaped() -> None:\n    out = render_template('<p>{{ body }}</p>', {'body': '<script>alert(\"x\")</script>'})\n    assert out == '<p>&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;</p>'\n\ndef test_safe_markup_is_not_double_escaped() -> None:\n    badge = SafeMarkup('<b>OK</b>')\n    assert escape_html(badge) == '<b>OK</b>'\n    out = render_template('<div>{{ badge }} {{ raw }}</div>', {'badge': badge, 'raw': 'a & b'})\n    assert out == '<div><b>OK</b> a &amp; b</div>'\n"
+    }
+  },
+  {
+    "id": "rich_ansi_display_width",
+    "title": "Terminal cell width calculation counts ANSI escape sequences and ignores wide CJK chars (inspired by Rich)",
+    "tags": [
+      "rich",
+      "terminal",
+      "unicode"
+    ],
+    "prompt": "Tests in tests/test_width.py fail: visible_width() counts ANSI color escape codes as visible characters and treats East Asian wide characters (CJK) as width 1 instead of 2, breaking pad_right() alignment. Fix it.",
+    "verify_command": "pytest -q",
+    "files": {
+      "termui/__init__.py": "",
+      "termui/ansi.py": "import re\n\nANSI_RE = re.compile(r'\\x1b\\[[0-9;]*[A-Za-z]')\n\ndef strip_ansi(text: str) -> str:\n    return ANSI_RE.sub('', text)\n",
+      "termui/width.py": "def visible_width(text: str) -> int:\n    return len(text)\n\ndef pad_right(text: str, width: int, fill: str = ' ') -> str:\n    pad = max(0, width - visible_width(text))\n    return text + (fill * pad)\n",
+      "tests/test_width.py": "from termui.width import pad_right, visible_width\n\ndef test_ansi_codes_have_zero_width() -> None:\n    colored = '\\x1b[32mPASS\\x1b[0m'\n    assert visible_width(colored) == 4\n    assert pad_right(colored, 8) == '\\x1b[32mPASS\\x1b[0m    '\n\ndef test_cjk_wide_characters_have_width_two() -> None:\n    assert visible_width('测试ab') == 6\n    assert pad_right('测试', 6) == '测试  '\n"
+    }
+  },
+  {
+    "id": "pydantic_shared_mutable_default",
+    "title": "Schema validator leaks shared mutable defaults and skips nested model validation (inspired by Pydantic)",
+    "tags": [
+      "pydantic",
+      "validation",
+      "multi-file"
+    ],
+    "prompt": "Tests in tests/test_schema.py fail: missing list/dict fields share the same mutable default object across instances, and nested FieldSpec validators are not applied recursively. Fix the validator.",
+    "verify_command": "pytest -q",
+    "files": {
+      "schemalib/__init__.py": "",
+      "schemalib/fields.py": "from dataclasses import dataclass\nfrom typing import Any\n\n@dataclass(frozen=True)\nclass FieldSpec:\n    expected_type: type | dict[str, 'FieldSpec']\n    required: bool = True\n    default: Any = None\n",
+      "schemalib/validator.py": "from typing import Any\nfrom schemalib.fields import FieldSpec\n\nclass ValidationError(ValueError):\n    pass\n\ndef validate(data: dict[str, Any], schema: dict[str, FieldSpec]) -> dict[str, Any]:\n    out: dict[str, Any] = {}\n    for name, spec in schema.items():\n        if name not in data:\n            if spec.required:\n                raise ValidationError(f'Missing required field: {name}')\n            out[name] = spec.default\n            continue\n        val = data[name]\n        if isinstance(spec.expected_type, dict):\n            if not isinstance(val, dict):\n                raise ValidationError(f'Field {name} must be a dict')\n            out[name] = val\n        else:\n            if not isinstance(val, spec.expected_type):\n                raise ValidationError(f'Field {name} expected {spec.expected_type.__name__}')\n            out[name] = val\n    return out\n",
+      "tests/test_schema.py": "import pytest\nfrom schemalib.fields import FieldSpec\nfrom schemalib.validator import ValidationError, validate\n\nSCHEMA = {\n    'name': FieldSpec(str),\n    'tags': FieldSpec(list, required=False, default=[]),\n    'meta': FieldSpec({'retries': FieldSpec(int, required=False, default=3)}, required=False, default={'retries': 3}),\n}\n\ndef test_mutable_defaults_are_isolated() -> None:\n    a = validate({'name': 'a'}, SCHEMA)\n    b = validate({'name': 'b'}, SCHEMA)\n    a['tags'].append('x')\n    assert b['tags'] == []\n\ndef test_nested_schema_is_validated_and_filled() -> None:\n    res = validate({'name': 'job', 'meta': {}}, SCHEMA)\n    assert res['meta']['retries'] == 3\n    with pytest.raises(ValidationError):\n        validate({'name': 'job', 'meta': {'retries': 'bad'}}, SCHEMA)\n"
+    }
+  },
+  {
+    "id": "url_join_query_fragment",
+    "title": "URL helper drops base path segments and mishandles query/fragment merge (inspired by httpx/urllib)",
+    "tags": [
+      "httpx",
+      "url",
+      "rfc3986"
+    ],
+    "prompt": "Tests in tests/test_url.py fail: merge_query_params() drops existing query params or mishandles fragments (#section), and join_api_path() strips the base path prefix (e.g. '/v1') when endpoint starts with '/'. Fix it.",
+    "verify_command": "pytest -q",
+    "files": {
+      "urllib_mini/__init__.py": "",
+      "urllib_mini/join.py": "from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit\n\ndef join_api_path(base_url: str, endpoint: str) -> str:\n    return urljoin(base_url, endpoint)\n\ndef merge_query_params(url: str, extra_params: dict[str, str]) -> str:\n    return f'{url}?{urlencode(extra_params)}'\n",
+      "tests/test_url.py": "from urllib_mini.join import join_api_path, merge_query_params\n\ndef test_join_api_path_preserves_base_prefix() -> None:\n    assert join_api_path('https://api.example.com/v1', '/users') == 'https://api.example.com/v1/users'\n    assert join_api_path('https://api.example.com/v1/', 'users/42') == 'https://api.example.com/v1/users/42'\n\ndef test_merge_query_params_preserves_existing_and_fragment() -> None:\n    out = merge_query_params('https://example.com/search?q=agent&page=1#top', {'page': '2', 'sort': 'asc'})\n    assert out == 'https://example.com/search?q=agent&page=2&sort=asc#top'\n"
+    }
+  },
+  {
+    "id": "ratelimit_token_bucket",
+    "title": "Token bucket rate limiter overflows capacity and loses fractional refill tokens (inspired by aiolimiter)",
+    "tags": [
+      "ratelimit",
+      "concurrency",
+      "math"
+    ],
+    "prompt": "Tests in tests/test_limiter.py fail: token refill truncates to int (losing fractional accrual on frequent checks) and fails to cap tokens at burst capacity. Fix TokenBucket.",
+    "verify_command": "pytest -q",
+    "files": {
+      "limiter/__init__.py": "",
+      "limiter/clock.py": "class FakeClock:\n    def __init__(self, start: float = 0.0) -> None:\n        self.now = start\n\n    def advance(self, seconds: float) -> None:\n        self.now += seconds\n\n    def __call__(self) -> float:\n        return self.now\n",
+      "limiter/bucket.py": "from collections.abc import Callable\n\nclass TokenBucket:\n    def __init__(self, rate_per_sec: float, capacity: float, clock: Callable[[], float]) -> None:\n        self.rate_per_sec = rate_per_sec\n        self.capacity = capacity\n        self._clock = clock\n        self._tokens = float(capacity)\n        self._last = clock()\n\n    def _refill(self) -> None:\n        now = self._clock()\n        elapsed = max(0.0, now - self._last)\n        self._tokens += int(elapsed * self.rate_per_sec)\n        self._last = now\n\n    def acquire(self, cost: float = 1.0) -> bool:\n        self._refill()\n        if self._tokens >= cost:\n            self._tokens -= cost\n            return True\n        return False\n",
+      "tests/test_limiter.py": "from limiter.bucket import TokenBucket\nfrom limiter.clock import FakeClock\n\ndef test_fractional_refill_accumulates() -> None:\n    clk = FakeClock()\n    b = TokenBucket(rate_per_sec=2.0, capacity=2.0, clock=clk)\n    assert b.acquire(2.0) is True\n    assert b.acquire(1.0) is False\n    # Two 0.3s ticks at 2 tok/s = 1.2 tokens -> should allow 1.0\n    clk.advance(0.3)\n    assert b.acquire(1.0) is False\n    clk.advance(0.3)\n    assert b.acquire(1.0) is True\n\ndef test_refill_capped_at_capacity() -> None:\n    clk = FakeClock()\n    b = TokenBucket(rate_per_sec=10.0, capacity=3.0, clock=clk)\n    clk.advance(100.0)\n    assert b.acquire(3.0) is True\n    assert b.acquire(1.0) is False\n"
+    }
+  },
+  {
+    "id": "cursor_pagination_off_by_one",
+    "title": "Cursor pagination skips boundary items and misreports has_more (inspired by REST/GraphQL APIs)",
+    "tags": [
+      "pagination",
+      "api",
+      "boundary"
+    ],
+    "prompt": "Tests in tests/test_pagination.py fail: paginate() skips an item at page boundaries, reports has_more=True on exact multiples of page_size, and breaks on invalid cursors. Fix it.",
+    "verify_command": "pytest -q",
+    "files": {
+      "pagelib/__init__.py": "",
+      "pagelib/cursor.py": "import base64\n\ndef encode_cursor(index: int) -> str:\n    return base64.urlsafe_b64encode(f'idx:{index}'.encode()).decode()\n\ndef decode_cursor(token: str) -> int:\n    try:\n        raw = base64.urlsafe_b64decode(token.encode()).decode()\n        if not raw.startswith('idx:'):\n            raise ValueError('bad prefix')\n        idx = int(raw[4:])\n        if idx < 0:\n            raise ValueError('negative')\n        return idx\n    except Exception as exc:\n        raise ValueError(f'Invalid cursor: {token!r}') from exc\n",
+      "pagelib/paginate.py": "from dataclasses import dataclass\nfrom pagelib.cursor import decode_cursor, encode_cursor\n\n@dataclass(frozen=True)\nclass Page:\n    items: list[str]\n    next_cursor: str | None\n    has_more: bool\n\ndef paginate(items: list[str], *, page_size: int = 2, cursor: str | None = None) -> Page:\n    if page_size <= 0:\n        raise ValueError('page_size must be positive')\n    start = decode_cursor(cursor) + 1 if cursor is not None else 0\n    chunk = items[start : start + page_size]\n    end = start + len(chunk)\n    has_more = end >= len(items) - 1 and len(chunk) == page_size\n    next_cursor = encode_cursor(end) if has_more else None\n    return Page(items=chunk, next_cursor=next_cursor, has_more=has_more)\n",
+      "tests/test_pagination.py": "import pytest\nfrom pagelib.paginate import paginate\n\ndef test_exact_multiple_walks_all_items_without_skips() -> None:\n    data = ['a', 'b', 'c', 'd']\n    p1 = paginate(data, page_size=2)\n    assert p1.items == ['a', 'b']\n    assert p1.has_more is True\n    assert p1.next_cursor is not None\n    p2 = paginate(data, page_size=2, cursor=p1.next_cursor)\n    assert p2.items == ['c', 'd']\n    assert p2.has_more is False\n    assert p2.next_cursor is None\n\ndef test_non_multiple_and_invalid_cursor() -> None:\n    data = ['a', 'b', 'c']\n    p1 = paginate(data, page_size=2)\n    p2 = paginate(data, page_size=2, cursor=p1.next_cursor)\n    assert p1.items + p2.items == data\n    assert p2.has_more is False\n    with pytest.raises(ValueError):\n        paginate(data, cursor='not-valid-base64!!!')\n"
+    }
+  }
+]

@@ -1,0 +1,688 @@
+"""Ablation evaluation runner supporting live LLM APIs, prefix-aware simulation,
+multi-agent heterogeneous routing, and real Git/SWE-bench repositories."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+import time
+from pathlib import Path
+
+from stratum.agent import (
+    DEFAULT_SYSTEM_PROMPT,
+    AgentSession,
+    BudgetConfig,
+    BudgetExceededEvent,
+    SubagentOrchestrator,
+    SubagentRole,
+    default_scout_model_for,
+)
+from stratum.ai import (
+    DEFAULT_REGISTRY,
+    AssistantMessage,
+    FauxProvider,
+    LLMRequest,
+    ModelCost,
+    ModelSpec,
+    ProviderRegistry,
+    TextContent,
+    ToolCallContent,
+    compute_usage,
+    resolve_model,
+)
+from stratum.context import (
+    compute_prefix_fingerprint,
+    estimate_context_tokens,
+)
+from stratum.policy import DockerSandbox, SandboxBackend, SandboxConfig, create_sandbox
+from stratum.recovery import CheckpointManager
+from stratum.session import MessageEntry, SessionManager
+from stratum.tools import attach_multi_agent, create_default_tools
+
+from .configs import ABLATION_CONFIGS, DEFAULT_CONTEXT_ABLATION, AblationConfig
+from .report import (
+    FailureCategory,
+    TaskRunMetrics,
+    render_markdown_report,
+    save_predictions_jsonl,
+    save_report,
+)
+from .tasks import EvalTask, load_tasks
+from .workspace import (
+    IsolationMode,
+    apply_post_test_patch,
+    extract_model_patch,
+    prepare_task_workspace,
+    verify_workspace,
+)
+
+
+def _verify_workspace(workspace: Path, command: str) -> bool:
+    """Run task verification command (backward-compatible boolean helper)."""
+    passed, _ = verify_workspace(workspace, command)
+    return passed
+
+
+def _build_simulated_provider(task: EvalTask, cfg: AblationConfig, model: ModelSpec) -> FauxProvider:
+    """
+    Build a deterministic prefix-cache-aware simulator that exercises real tools,
+    real ContextEngine prefix layout, real Epoch/naive masking, real subagents,
+    and real pytest verification without network API keys.
+    """
+    # Per-session prefix state keyed by cache_key so parent & subagents track cache independently
+    sessions_state: dict[str, dict[str, object]] = {}
+
+    target_files = sorted(p for p in task.files if p.endswith(".py") and not p.startswith("tests/"))
+    edit_file = task.reference_edits[0][0] if task.reference_edits else (target_files[-1] if target_files else "")
+    test_files = sorted(p for p in task.files if p.startswith("tests/"))
+
+    steps: list[tuple[str, dict[str, object]]] = []
+    if cfg.enable_multi_agent:
+        scout_targets = [p for p in [*test_files[:1], edit_file] if p]
+        steps.append(
+            (
+                "delegate_task",
+                {
+                    "role": "explorer",
+                    "task": f"Inspect {', '.join(scout_targets)} and report exact lines causing test failure.",
+                    "focus_files": scout_targets,
+                },
+            )
+        )
+    elif cfg.inject_repo_map:
+        # RepoMap already injected in Semi-Static zone: go directly to test + target file
+        if test_files:
+            steps.append(("read", {"path": test_files[0]}))
+        if edit_file:
+            steps.append(("read", {"path": edit_file}))
+        # In naive_per_turn_masking, include a couple extra exploratory reads/greps typical of
+        # multi-file tasks so per-turn pruning triggers and its cache-busting penalty is visible
+        if cfg.masking_policy.collapse_non_stale_reads:
+            for extra_f in target_files:
+                if extra_f != edit_file:
+                    steps.append(("read", {"path": extra_f}))
+            steps.append(("grep", {"pattern": "def "}))
+    elif cfg.include_semantic_tools:
+        steps.append(("repo_map", {"max_tokens": 800}))
+        if edit_file:
+            steps.append(("symbol_outline", {"path": edit_file}))
+            steps.append(("read", {"path": edit_file}))
+    else:
+        # Baseline explores via grep + reading all candidate files
+        steps.append(("grep", {"pattern": "def "}))
+        for f in [*test_files, *target_files]:
+            steps.append(("read", {"path": f}))
+
+    for path, old_text, new_text in task.reference_edits:
+        steps.append(("edit", {"path": path, "old_text": old_text, "new_text": new_text}))
+
+    # Verify with pytest via bash tool
+    steps.append(("bash", {"command": f'"{sys.executable}" -m pytest -q'}))
+
+    coord_step_idx = {"n": 0}
+    sub_step_idx: dict[str, int] = {}
+
+    def _compute_sim_usage(req: LLMRequest, active_model: ModelSpec) -> tuple[AssistantMessage | None, int, object]:
+        ck = req.cache_key or "default"
+        st = sessions_state.setdefault(
+            ck,
+            {"prev_fp": None, "prev_msg_count": 0, "prev_prompt_tokens": 0, "ts": 10_000},
+        )
+        prompt_tokens = estimate_context_tokens(req.messages, system_blocks=req.system_blocks, tools=req.tools)
+        prev_fp = st["prev_fp"]
+        prev_count = int(st["prev_msg_count"])  # type: ignore[arg-type]
+        prev_prompt = int(st["prev_prompt_tokens"])  # type: ignore[arg-type]
+        ts = int(st["ts"]) + 5_000  # type: ignore[arg-type]
+        st["ts"] = ts
+
+        cache_read = 0
+        cache_write = 0
+        if req.cache_retention != "none":
+            if prev_fp is not None and len(req.messages) >= prev_count:
+                curr_prefix_fp = compute_prefix_fingerprint(req, prefix_message_count=prev_count)
+                if curr_prefix_fp == prev_fp:
+                    cache_read = min(prev_prompt, prompt_tokens)
+            if cache_read == 0:
+                cache_write = prompt_tokens
+
+        uncached = max(0, prompt_tokens - cache_read - cache_write)
+        st["prev_fp"] = compute_prefix_fingerprint(req, prefix_message_count=len(req.messages))
+        st["prev_msg_count"] = len(req.messages)
+        st["prev_prompt_tokens"] = prompt_tokens
+
+        usage = compute_usage(
+            input_tokens=uncached,
+            output_tokens=60,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cost_spec=active_model.cost,
+        )
+        return None, ts, usage
+
+    def _handler(req: LLMRequest, call_idx: int) -> AssistantMessage:
+        active_model = req.model if req.model.cost.input > 0 else model
+        _, ts, usage = _compute_sim_usage(req, active_model)
+        sys_text = req.system_blocks[0].text if req.system_blocks else ""
+
+        # Isolated subagent simulated turns (reads candidate files, returns compact brief)
+        if "Explorer subagent" in sys_text or "Reviewer & Verifier subagent" in sys_text:
+            ck = req.cache_key or "sub"
+            idx = sub_step_idx.get(ck, 0)
+            sub_step_idx[ck] = idx + 1
+            sub_files = [*test_files[:1], *target_files]
+            if idx < len(sub_files):
+                return AssistantMessage(
+                    content=(ToolCallContent(id=f"sub_{call_idx}", name="read", arguments={"path": sub_files[idx]}),),
+                    provider=active_model.provider,
+                    model=active_model.model_id,
+                    api=active_model.api,
+                    usage=usage,  # type: ignore[arg-type]
+                    stop_reason="tool_use",
+                    timestamp=ts,
+                )
+            return AssistantMessage(
+                content=(TextContent(text=f"Explorer brief: root cause located in {edit_file or 'target module'}."),),
+                provider=active_model.provider,
+                model=active_model.model_id,
+                api=active_model.api,
+                usage=usage,  # type: ignore[arg-type]
+                stop_reason="stop",
+                timestamp=ts,
+            )
+
+        idx = coord_step_idx["n"]
+        coord_step_idx["n"] = idx + 1
+        if idx < len(steps):
+            tool_name, args = steps[idx]
+            return AssistantMessage(
+                content=(ToolCallContent(id=f"sim_{call_idx}", name=tool_name, arguments=args),),
+                provider=active_model.provider,
+                model=active_model.model_id,
+                api=active_model.api,
+                usage=usage,  # type: ignore[arg-type]
+                stop_reason="tool_use",
+                timestamp=ts,
+            )
+
+        return AssistantMessage(
+            content=(TextContent(text=f"Completed fix for {task.id} and verified tests pass."),),
+            provider=active_model.provider,
+            model=active_model.model_id,
+            api=active_model.api,
+            usage=usage,  # type: ignore[arg-type]
+            stop_reason="stop",
+            timestamp=ts,
+        )
+
+    return FauxProvider(handler=_handler)
+
+
+def _classify_failure(
+    *,
+    passed: bool,
+    timed_out: bool,
+    budget_reason: str | None,
+    error_str: str | None,
+) -> FailureCategory:
+    if passed:
+        return "none"
+    if timed_out:
+        return "timeout"
+    if budget_reason == "stuck_loop":
+        return "stuck_loop"
+    if budget_reason is not None:
+        return "budget_exceeded"
+    if error_str:
+        return "runtime_error"
+    return "test_failed"
+
+
+def _build_eval_sandbox(
+    workspace: Path,
+    task: EvalTask,
+    *,
+    simulate: bool,
+    use_task_docker: bool,
+    docker_workdir: str,
+    docker_memory: str,
+    docker_image_override: str | None = None,
+) -> SandboxBackend | None:
+    """
+    Bind BashTool to the task's container image (L2 DockerSandbox) for SWE-bench Pro / FeatureBench
+    runs so agent-side tests execute in the exact same runtime environment as final verification.
+    """
+    effective_img = docker_image_override or task.docker_image
+    if simulate or not use_task_docker or not effective_img:
+        return None
+    cfg = SandboxConfig(
+        mode="docker",
+        docker_image=effective_img,
+        allow_network=False,
+        memory_limit=docker_memory,
+        cpu_limit="2.0",
+        pids_limit=512,
+        readonly_rootfs=False,
+        mount_dir=docker_workdir,
+    )
+    return create_sandbox(workspace, cfg)
+
+
+def _system_prompt_for_eval(sandbox: SandboxBackend | None, docker_workdir: str) -> str:
+    if isinstance(sandbox, DockerSandbox):
+        return (
+            "You are stratum, a precise coding agent working in a local repository. "
+            "Use tools to inspect files before editing, keep changes minimal and verified, "
+            "and explain concrete results concisely. "
+            f"Shell commands execute inside an isolated Linux Docker container with the repository "
+            f"mounted at {docker_workdir}; use standard POSIX shell commands and avoid interactive pagers."
+        )
+    return DEFAULT_SYSTEM_PROMPT
+
+
+async def run_single_eval(
+    task: EvalTask,
+    cfg: AblationConfig,
+    *,
+    model: ModelSpec,
+    simulate: bool = False,
+    api_key: str | None = None,
+    max_turns: int = 25,
+    task_timeout_sec: float = 180.0,
+    repo_cache_dir: Path | None = None,
+    isolation_mode: IsolationMode = "archive",
+    scout_model: ModelSpec | None = None,
+    use_task_docker: bool = True,
+    docker_workdir: str = "/testbed",
+    docker_memory: str = "4g",
+    docker_image_override: str | None = None,
+) -> TaskRunMetrics:
+    started = time.perf_counter()
+    with prepare_task_workspace(
+        task,
+        config_name=cfg.name,
+        repo_cache_dir=repo_cache_dir,
+        isolation_mode=isolation_mode,
+    ) as workspace:
+        registry: ProviderRegistry
+        run_model = model
+        resolved_scout: ModelSpec | None = scout_model
+
+        if simulate:
+            base_cost = (
+                model.cost
+                if model.cost.input > 0
+                else ModelCost(input=3.0, output=15.0, cache_read=0.3, cache_write=3.75)
+            )
+            run_model = ModelSpec(
+                provider="faux",
+                model_id=f"sim-{model.model_id}",
+                api="faux",
+                context_window=model.context_window,
+                max_output_tokens=model.max_output_tokens,
+                cost=base_cost,
+                supports_cache_control=True,
+            )
+            if cfg.enable_multi_agent and cfg.heterogeneous_routing:
+                real_scout = scout_model or default_scout_model_for(model)
+                scout_cost = (
+                    real_scout.cost
+                    if real_scout.cost.input > 0 and real_scout.key != model.key
+                    else ModelCost(
+                        input=base_cost.input * 0.25,
+                        output=base_cost.output * 0.25,
+                        cache_read=base_cost.cache_read * 0.25,
+                        cache_write=base_cost.cache_write * 0.25,
+                    )
+                )
+                resolved_scout = ModelSpec(
+                    provider="faux",
+                    model_id=f"sim-scout-{real_scout.model_id}",
+                    api="faux",
+                    context_window=real_scout.context_window,
+                    max_output_tokens=real_scout.max_output_tokens,
+                    cost=scout_cost,
+                    supports_cache_control=True,
+                )
+            registry = ProviderRegistry()
+            registry.register("faux", _build_simulated_provider(task, cfg, run_model))
+        else:
+            registry = DEFAULT_REGISTRY
+
+        session_mgr = SessionManager.in_memory(str(workspace))
+        task_sandbox = _build_eval_sandbox(
+            workspace,
+            task,
+            simulate=simulate,
+            use_task_docker=use_task_docker,
+            docker_workdir=docker_workdir,
+            docker_memory=docker_memory,
+            docker_image_override=docker_image_override,
+        )
+        tools = create_default_tools(
+            workspace,
+            include_semantic=cfg.include_semantic_tools,
+            enable_diagnostics=cfg.enable_diagnostics,
+            sandbox=task_sandbox,
+            session=session_mgr if (cfg.masking_policy.enabled or cfg.include_semantic_tools) else None,
+        )
+        agent = AgentSession(
+            model=run_model,
+            session=session_mgr,
+            tools=tools,
+            system_prompt=_system_prompt_for_eval(task_sandbox, docker_workdir),
+            registry=registry,
+            api_key=api_key,
+            cache_retention=cfg.prefix_config.cache_retention,
+            compaction_settings=cfg.compaction_settings,
+            masking_policy=cfg.masking_policy,
+            prefix_config=cfg.prefix_config,
+            inject_repo_map=cfg.inject_repo_map,
+            max_turns=max_turns,
+            budget_config=BudgetConfig(max_turns=max_turns, max_consecutive_identical_errors=3),
+            checkpoint_manager=CheckpointManager(workspace),
+        )
+
+        orchestrator: SubagentOrchestrator | None = None
+        if cfg.enable_multi_agent:
+            role_models: dict[SubagentRole, ModelSpec] | None = None
+            if resolved_scout is not None:
+                role_models = {"explorer": resolved_scout, "reviewer": resolved_scout}
+            orchestrator = attach_multi_agent(
+                agent,
+                role_models=role_models,
+                auto_heterogeneous_routing=cfg.heterogeneous_routing,
+            )
+
+        error_str: str | None = None
+        timed_out = False
+        budget_reason: str | None = None
+        cancel_event = asyncio.Event()
+
+        async def _drive_agent() -> None:
+            nonlocal budget_reason
+            stream = agent.prompt(task.prompt, cancel_event=cancel_event)
+            async for ev in stream:
+                if isinstance(ev, BudgetExceededEvent):
+                    budget_reason = ev.reason
+            await stream.result()
+
+        try:
+            await asyncio.wait_for(_drive_agent(), timeout=task_timeout_sec)
+        except TimeoutError:
+            timed_out = True
+            cancel_event.set()
+            error_str = f"Task timed out after {task_timeout_sec:.0f}s"
+        except Exception as exc:
+            error_str = str(exc)
+
+        model_patch = await asyncio.to_thread(extract_model_patch, workspace)
+
+        # Standard SWE-bench / FeatureBench protocol: apply hidden evaluation tests AFTER agent finishes
+        test_patch_ok = True
+        if task.test_patch and (task.test_patch_stage == "post" or task.reverse_test_patch):
+            test_patch_ok, patch_err = await asyncio.to_thread(
+                apply_post_test_patch,
+                workspace,
+                task.test_patch,
+                reverse=task.reverse_test_patch,
+            )
+            if not test_patch_ok and not error_str:
+                error_str = f"Failed to apply post-stage test_patch: {patch_err}"
+
+        if test_patch_ok:
+            effective_img = docker_image_override or task.docker_image
+            verify_docker_img = effective_img if (use_task_docker and not simulate) else None
+            verify_cmd = f"PYTHONPATH={docker_workdir} {task.verify_command}" if verify_docker_img else task.verify_command
+            passed, _verify_out = await asyncio.to_thread(
+                verify_workspace,
+                workspace,
+                verify_cmd,
+                docker_image=verify_docker_img,
+                docker_workdir=docker_workdir,
+            )
+        else:
+            passed = False
+
+        duration = time.perf_counter() - started
+
+        branch = session_mgr.get_branch()
+        assistant_msgs = [
+            e.message
+            for e in branch
+            if isinstance(e, MessageEntry) and isinstance(e.message, AssistantMessage)
+        ]
+        tool_calls = sum(len(m.tool_calls) for m in assistant_msgs)
+        peak_prompt = max((m.usage.prompt_tokens for m in assistant_msgs), default=0)
+        usage = agent.cumulative_usage()
+        cache_rep = agent.cache_report()
+        unexpected_missed = sum(m.missed_tokens for m in cache_rep.misses if m.reason == "prefix_mutated")
+
+        sub_totals = orchestrator.totals() if orchestrator is not None else {}
+        sub_runs = int(sub_totals.get("runs", 0))
+        sub_tokens = int(sub_totals.get("total_tokens", 0))
+        sub_cost = float(sub_totals.get("total_cost_usd", 0.0))
+
+        failure_category = _classify_failure(
+            passed=passed,
+            timed_out=timed_out,
+            budget_reason=budget_reason,
+            error_str=error_str,
+        )
+
+        return TaskRunMetrics(
+            task_id=task.id,
+            config_name=cfg.name,
+            passed=passed,
+            turns=len(assistant_msgs),
+            tool_calls=tool_calls,
+            peak_prompt_tokens=peak_prompt,
+            total_prompt_tokens=usage.prompt_tokens,
+            cache_read_tokens=usage.cache_read_tokens,
+            cache_hit_rate=cache_rep.overall_hit_rate,
+            missed_tokens=cache_rep.missed_tokens,
+            missed_cost_usd=cache_rep.missed_cost_usd,
+            epoch_collapses=cache_rep.epoch_resets,
+            compactions=cache_rep.compaction_resets,
+            # Total cost ALWAYS includes subagent spend for honest single-vs-multi comparisons
+            total_cost_usd=usage.cost.total + sub_cost,
+            duration_sec=duration,
+            error=error_str,
+            failure_category=failure_category,
+            unexpected_missed_tokens=unexpected_missed,
+            subagent_runs=sub_runs,
+            subagent_tokens=sub_tokens,
+            subagent_cost_usd=sub_cost,
+            model_patch=model_patch,
+        )
+
+
+async def run_ablation_suite(
+    *,
+    config_names: list[str],
+    tasks: list[EvalTask],
+    model: ModelSpec,
+    simulate: bool = False,
+    api_key: str | None = None,
+    max_turns: int = 25,
+    task_timeout_sec: float = 180.0,
+    verbose: bool = False,
+    concurrency: int = 1,
+    output_dir: Path | None = None,
+    repo_cache_dir: Path | None = None,
+    isolation_mode: IsolationMode = "archive",
+    scout_model: ModelSpec | None = None,
+    predictions_out: Path | None = None,
+    use_task_docker: bool = True,
+    docker_workdir: str = "/testbed",
+    docker_memory: str = "4g",
+    docker_image_override: str | None = None,
+) -> list[TaskRunMetrics]:
+    jobs: list[tuple[int, str, EvalTask]] = []
+    idx = 0
+    for cfg_name in config_names:
+        for task in tasks:
+            idx += 1
+            jobs.append((idx, cfg_name, task))
+
+    total = len(jobs)
+    sem = asyncio.Semaphore(max(1, concurrency))
+    ordered: list[TaskRunMetrics | None] = [None] * total
+    mode_label = "simulated-prefix-cache" if simulate else "live-api"
+
+    async def _run_job(slot: int, job_idx: int, cfg_name: str, task: EvalTask) -> None:
+        cfg = ABLATION_CONFIGS[cfg_name]
+        async with sem:
+            if verbose:
+                print(f"[{job_idx}/{total}] Running {task.id} ({cfg_name})...", flush=True)
+            metrics = await run_single_eval(
+                task,
+                cfg,
+                model=model,
+                simulate=simulate,
+                api_key=api_key,
+                max_turns=max_turns,
+                task_timeout_sec=task_timeout_sec,
+                repo_cache_dir=repo_cache_dir,
+                isolation_mode=isolation_mode,
+                scout_model=scout_model,
+                use_task_docker=use_task_docker,
+                docker_workdir=docker_workdir,
+                docker_memory=docker_memory,
+                docker_image_override=docker_image_override,
+            )
+            ordered[slot] = metrics
+            done_rows = [m for m in ordered if m is not None]
+            if output_dir is not None:
+                save_report(
+                    done_rows,
+                    output_dir=output_dir,
+                    mode_label=mode_label,
+                    model_key=model.key,
+                )
+            if predictions_out is not None:
+                save_predictions_jsonl(
+                    done_rows,
+                    output_path=predictions_out,
+                    model_key=model.key,
+                )
+            if verbose:
+                status = "PASS" if metrics.passed else f"FAIL({metrics.failure_category})"
+                err_suffix = f" err={metrics.error}" if metrics.error else ""
+                print(
+                    f"  [{job_idx}/{total}] {task.id} ({cfg_name}) -> {status} turns={metrics.turns} "
+                    f"prompt={metrics.total_prompt_tokens} hit={metrics.cache_hit_rate * 100:.1f}% "
+                    f"epochs={metrics.epoch_collapses} cost=${metrics.total_cost_usd:.5f} "
+                    f"({metrics.duration_sec:.1f}s){err_suffix}",
+                    flush=True,
+                )
+
+    await asyncio.gather(*(_run_job(slot, job_idx, cfg_name, task) for slot, (job_idx, cfg_name, task) in enumerate(jobs)))
+    return [m for m in ordered if m is not None]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m evals.runner", description="Run stratum ablation evaluation suite")
+    parser.add_argument("--model", default="anthropic/claude-sonnet-4-5", help="Model spec for pricing and live API")
+    parser.add_argument(
+        "--scout-model",
+        default=None,
+        help="Optional explicit model spec for explorer/reviewer roles in multi_agent_hetero",
+    )
+    parser.add_argument(
+        "--configs",
+        nargs="+",
+        default=list(DEFAULT_CONTEXT_ABLATION),
+        choices=list(ABLATION_CONFIGS.keys()),
+        help="Ablation configurations to compare",
+    )
+    parser.add_argument("--tasks-file", default=None, help="JSON or JSONL (including SWE-bench) evaluation tasks file")
+    parser.add_argument("--tasks", nargs="+", default=None, help="Optional subset of task IDs to run")
+    parser.add_argument("--limit", type=int, default=None, help="Optional cap on number of tasks to run from tasks file")
+    parser.add_argument("--max-turns", type=int, default=25, help="Max turns per task (use 35-50 for large SWE-bench repos)")
+    parser.add_argument("--task-timeout", type=float, default=180.0, help="Per-task timeout in seconds")
+    parser.add_argument("--concurrency", type=int, default=1, help="Number of eval tasks to run in parallel")
+    parser.add_argument("--repo-cache-dir", default=".stratum/eval_repos", help="Local bare-mirror cache for Git/SWE-bench repos")
+    parser.add_argument(
+        "--isolation",
+        choices=["archive", "worktree"],
+        default="archive",
+        help="Git repo checkout mode: 'archive' (anti-leakage fresh git init) or 'worktree' (fast detached worktree)",
+    )
+    parser.add_argument("--predictions-out", default=None, help="Optional path to emit SWE-bench predictions.jsonl")
+    parser.add_argument(
+        "--no-docker",
+        action="store_true",
+        help="Disable per-task DockerSandbox execution even when tasks specify docker_image",
+    )
+    parser.add_argument(
+        "--docker-workdir",
+        default="/testbed",
+        help="Container mount/workdir path for task DockerSandbox and verification (default /testbed)",
+    )
+    parser.add_argument(
+        "--docker-memory",
+        default="4g",
+        help="Memory limit per task DockerSandbox container (default 4g)",
+    )
+    parser.add_argument(
+        "--docker-image-override",
+        default=None,
+        help="Optional local Docker image override for all tasks (e.g. stratum-featurebench-py313:latest)",
+    )
+    parser.add_argument("--quiet", action="store_true", help="Suppress per-task progress logs")
+    parser.add_argument(
+        "--simulate",
+        action="store_true",
+        help="Run offline prefix-cache-aware simulation exercising real tools and pytest verification",
+    )
+    parser.add_argument("--output-dir", default="evals/results", help="Directory for Markdown/JSON reports")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    model = resolve_model(args.model)
+    scout_model = resolve_model(args.scout_model) if args.scout_model else None
+    tasks = load_tasks(Path(args.tasks_file) if args.tasks_file else None)
+    if args.tasks:
+        wanted = set(args.tasks)
+        tasks = [t for t in tasks if t.id in wanted]
+    if args.limit is not None and args.limit > 0:
+        tasks = tasks[: args.limit]
+
+    results = asyncio.run(
+        run_ablation_suite(
+            config_names=args.configs,
+            tasks=tasks,
+            model=model,
+            simulate=args.simulate,
+            max_turns=args.max_turns,
+            task_timeout_sec=args.task_timeout,
+            verbose=not args.quiet,
+            concurrency=args.concurrency,
+            output_dir=Path(args.output_dir),
+            repo_cache_dir=Path(args.repo_cache_dir),
+            isolation_mode=args.isolation,
+            scout_model=scout_model,
+            predictions_out=Path(args.predictions_out) if args.predictions_out else None,
+            use_task_docker=not args.no_docker,
+            docker_workdir=args.docker_workdir,
+            docker_memory=args.docker_memory,
+            docker_image_override=args.docker_image_override,
+        )
+    )
+    mode_label = "simulated-prefix-cache" if args.simulate else "live-api"
+    md_path, json_path = save_report(
+        results,
+        output_dir=Path(args.output_dir),
+        mode_label=mode_label,
+        model_key=model.key,
+    )
+    print(render_markdown_report(results, mode_label=mode_label, model_key=model.key))
+    print(f"Saved report: {md_path} and {json_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
