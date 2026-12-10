@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 import time
 from pathlib import Path
@@ -518,6 +519,56 @@ async def run_single_eval(
         )
 
 
+def _load_resume_metrics(output_dir: Path | None) -> dict[tuple[str, str], TaskRunMetrics]:
+    """Load previously completed runs from `<output_dir>/latest.json` for `--resume`."""
+    if output_dir is None:
+        return {}
+    json_path = output_dir / "latest.json"
+    if not json_path.exists():
+        return {}
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        rows = payload.get("runs", [])
+    except Exception:
+        return {}
+    loaded: dict[tuple[str, str], TaskRunMetrics] = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        # Retry previous runtime_error entries on resume
+        if item.get("failure_category") == "runtime_error":
+            continue
+        try:
+            m = TaskRunMetrics(
+                task_id=str(item["task_id"]),
+                config_name=str(item["config_name"]),
+                passed=bool(item["passed"]),
+                turns=int(item["turns"]),
+                tool_calls=int(item["tool_calls"]),
+                peak_prompt_tokens=int(item["peak_prompt_tokens"]),
+                total_prompt_tokens=int(item["total_prompt_tokens"]),
+                cache_read_tokens=int(item["cache_read_tokens"]),
+                cache_hit_rate=float(item["cache_hit_rate"]),
+                missed_tokens=int(item["missed_tokens"]),
+                missed_cost_usd=float(item["missed_cost_usd"]),
+                epoch_collapses=int(item["epoch_collapses"]),
+                compactions=int(item["compactions"]),
+                total_cost_usd=float(item["total_cost_usd"]),
+                duration_sec=float(item["duration_sec"]),
+                error=item.get("error"),
+                failure_category=item.get("failure_category", "none"),
+                unexpected_missed_tokens=int(item.get("unexpected_missed_tokens", 0)),
+                subagent_runs=int(item.get("subagent_runs", 0)),
+                subagent_tokens=int(item.get("subagent_tokens", 0)),
+                subagent_cost_usd=float(item.get("subagent_cost_usd", 0.0)),
+                model_patch=str(item.get("model_patch", "")),
+            )
+            loaded[(m.task_id, m.config_name)] = m
+        except (KeyError, TypeError, ValueError):
+            continue
+    return loaded
+
+
 async def run_ablation_suite(
     *,
     config_names: list[str],
@@ -538,6 +589,7 @@ async def run_ablation_suite(
     docker_workdir: str = "auto",
     docker_memory: str = "4g",
     docker_image_override: str | None = None,
+    resume: bool = False,
 ) -> list[TaskRunMetrics]:
     jobs: list[tuple[int, str, EvalTask]] = []
     idx = 0
@@ -551,27 +603,60 @@ async def run_ablation_suite(
     ordered: list[TaskRunMetrics | None] = [None] * total
     mode_label = "simulated-prefix-cache" if simulate else "live-api"
 
+    resumed_map = _load_resume_metrics(output_dir) if resume else {}
+    for slot, (_job_idx, cfg_name, task) in enumerate(jobs):
+        prev = resumed_map.get((task.id, cfg_name))
+        if prev is not None:
+            ordered[slot] = prev
+    if resumed_map and verbose:
+        reused = sum(1 for m in ordered if m is not None)
+        print(f"Resumed {reused}/{total} completed runs from {output_dir / 'latest.json' if output_dir else 'cache'}.", flush=True)
+
     async def _run_job(slot: int, job_idx: int, cfg_name: str, task: EvalTask) -> None:
+        if ordered[slot] is not None:
+            return
         cfg = ABLATION_CONFIGS[cfg_name]
         async with sem:
             if verbose:
                 print(f"[{job_idx}/{total}] Running {task.id} ({cfg_name})...", flush=True)
-            metrics = await run_single_eval(
-                task,
-                cfg,
-                model=model,
-                simulate=simulate,
-                api_key=api_key,
-                max_turns=max_turns,
-                task_timeout_sec=task_timeout_sec,
-                repo_cache_dir=repo_cache_dir,
-                isolation_mode=isolation_mode,
-                scout_model=scout_model,
-                use_task_docker=use_task_docker,
-                docker_workdir=docker_workdir,
-                docker_memory=docker_memory,
-                docker_image_override=docker_image_override,
-            )
+            t0 = time.perf_counter()
+            try:
+                metrics = await run_single_eval(
+                    task,
+                    cfg,
+                    model=model,
+                    simulate=simulate,
+                    api_key=api_key,
+                    max_turns=max_turns,
+                    task_timeout_sec=task_timeout_sec,
+                    repo_cache_dir=repo_cache_dir,
+                    isolation_mode=isolation_mode,
+                    scout_model=scout_model,
+                    use_task_docker=use_task_docker,
+                    docker_workdir=docker_workdir,
+                    docker_memory=docker_memory,
+                    docker_image_override=docker_image_override,
+                )
+            except Exception as exc:
+                metrics = TaskRunMetrics(
+                    task_id=task.id,
+                    config_name=cfg_name,
+                    passed=False,
+                    turns=0,
+                    tool_calls=0,
+                    peak_prompt_tokens=0,
+                    total_prompt_tokens=0,
+                    cache_read_tokens=0,
+                    cache_hit_rate=0.0,
+                    missed_tokens=0,
+                    missed_cost_usd=0.0,
+                    epoch_collapses=0,
+                    compactions=0,
+                    total_cost_usd=0.0,
+                    duration_sec=time.perf_counter() - t0,
+                    error=f"{type(exc).__name__}: {exc}",
+                    failure_category="runtime_error",
+                )
             ordered[slot] = metrics
             done_rows = [m for m in ordered if m is not None]
             if output_dir is not None:
@@ -653,6 +738,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--quiet", action="store_true", help="Suppress per-task progress logs")
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from completed runs in <output-dir>/latest.json (skipping already finished runs)",
+    )
+    parser.add_argument(
         "--simulate",
         action="store_true",
         help="Run offline prefix-cache-aware simulation exercising real tools and pytest verification",
@@ -691,6 +781,7 @@ def main(argv: list[str] | None = None) -> int:
             docker_workdir=args.docker_workdir,
             docker_memory=args.docker_memory,
             docker_image_override=args.docker_image_override,
+            resume=args.resume,
         )
     )
     mode_label = "simulated-prefix-cache" if args.simulate else "live-api"

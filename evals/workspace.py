@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -196,11 +197,40 @@ def ensure_cached_repo(
     return mirror_dir
 
 
+def _win_long_path(path: Path) -> Path:
+    """Prefix Windows absolute paths with `\\\\?\\` to bypass the 260-char MAX_PATH limit."""
+    resolved = path.resolve()
+    if sys.platform != "win32":
+        return resolved
+    raw = str(resolved)
+    if raw.startswith("\\\\?\\"):
+        return resolved
+    return Path("\\\\?\\" + raw)
+
+
+def _extract_tar_safely(archive_bytes: bytes, dest: Path) -> None:
+    """Extract a git archive tarball with Windows long-path support and tolerance for OS-invalid fixtures."""
+    target = _win_long_path(dest)
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
+        try:
+            tf.extractall(path=target, filter="data")
+            return
+        except OSError:
+            pass
+        # Fallback: extract member-by-member so one Windows-invalid filename cannot abort the repo
+        for member in tf.getmembers():
+            try:
+                tf.extract(member, path=target, filter="data")
+            except OSError:
+                continue
+
+
 def _init_clean_git_repo(workspace: Path) -> None:
     _run_git(["init", "-q"], cwd=workspace)
     _run_git(["config", "user.email", "eval@stratum.local"], cwd=workspace)
     _run_git(["config", "user.name", "stratum-eval"], cwd=workspace)
     _run_git(["config", "core.autocrlf", "false"], cwd=workspace)
+    _run_git(["config", "core.longpaths", "true"], cwd=workspace)
     _run_git(["add", "-A"], cwd=workspace)
     _run_git(["commit", "-q", "--allow-empty", "-m", "base"], cwd=workspace)
     _run_git(["tag", "-f", "stratum_base"], cwd=workspace)
@@ -311,7 +341,9 @@ def prepare_task_workspace(
     - `isolation_mode="worktree"`: attaches a detached `git worktree` directly from the cached repo
       for instant checkout on trusted local benchmarks.
     """
-    tmp_root = Path(tempfile.mkdtemp(prefix=f"stratum_eval_{task.id[:28]}_{config_name}_"))
+    # Keep workspace root short to avoid Windows MAX_PATH issues on deep monorepos
+    tmp_root = Path(tempfile.gettempdir()) / f"sw_{uuid.uuid4().hex[:8]}"
+    tmp_root.mkdir(parents=True, exist_ok=True)
     worktree_source: Path | None = None
 
     try:
@@ -328,8 +360,7 @@ def prepare_task_workspace(
                 )
 
             if archive_bytes is not None:
-                with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
-                    tf.extractall(path=tmp_root, filter="data")
+                _extract_tar_safely(archive_bytes, tmp_root)
                 _init_clean_git_repo(tmp_root)
             else:
                 cache_dir = repo_cache_dir or (Path.cwd() / ".stratum" / "eval_repos")
@@ -352,8 +383,7 @@ def prepare_task_workspace(
                         cwd=source_repo,
                         timeout=180.0,
                     )
-                    with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
-                        tf.extractall(path=tmp_root, filter="data")
+                    _extract_tar_safely(archive.stdout, tmp_root)
                     _init_clean_git_repo(tmp_root)
 
             if task.setup_patch:
@@ -388,7 +418,7 @@ def prepare_task_workspace(
             _run_git(["worktree", "remove", "--force", str(tmp_root)], cwd=worktree_source, check=False)
             _run_git(["worktree", "prune"], cwd=worktree_source, check=False)
         if tmp_root.exists():
-            shutil.rmtree(tmp_root, onexc=_force_remove_readonly)
+            shutil.rmtree(_win_long_path(tmp_root), onexc=_force_remove_readonly)
 
 
 def verify_workspace(
