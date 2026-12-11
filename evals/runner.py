@@ -519,7 +519,11 @@ async def run_single_eval(
         )
 
 
-def _load_resume_metrics(output_dir: Path | None) -> dict[tuple[str, str], TaskRunMetrics]:
+def _load_resume_metrics(
+    output_dir: Path | None,
+    *,
+    retry_categories: set[str] | None = None,
+) -> dict[tuple[str, str], TaskRunMetrics]:
     """Load previously completed runs from `<output_dir>/latest.json` for `--resume`."""
     if output_dir is None:
         return {}
@@ -531,12 +535,12 @@ def _load_resume_metrics(output_dir: Path | None) -> dict[tuple[str, str], TaskR
         rows = payload.get("runs", [])
     except Exception:
         return {}
+    skip_retry = retry_categories if retry_categories is not None else {"runtime_error"}
     loaded: dict[tuple[str, str], TaskRunMetrics] = {}
     for item in rows:
         if not isinstance(item, dict):
             continue
-        # Retry previous runtime_error entries on resume
-        if item.get("failure_category") == "runtime_error":
+        if not item.get("passed") and item.get("failure_category") in skip_retry:
             continue
         try:
             m = TaskRunMetrics(
@@ -590,6 +594,7 @@ async def run_ablation_suite(
     docker_memory: str = "4g",
     docker_image_override: str | None = None,
     resume: bool = False,
+    retry_categories: set[str] | None = None,
 ) -> list[TaskRunMetrics]:
     jobs: list[tuple[int, str, EvalTask]] = []
     idx = 0
@@ -603,7 +608,9 @@ async def run_ablation_suite(
     ordered: list[TaskRunMetrics | None] = [None] * total
     mode_label = "simulated-prefix-cache" if simulate else "live-api"
 
-    resumed_map = _load_resume_metrics(output_dir) if resume else {}
+    resumed_map = (
+        _load_resume_metrics(output_dir, retry_categories=retry_categories) if resume else {}
+    )
     for slot, (_job_idx, cfg_name, task) in enumerate(jobs):
         prev = resumed_map.get((task.id, cfg_name))
         if prev is not None:
@@ -743,6 +750,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Resume from completed runs in <output-dir>/latest.json (skipping already finished runs)",
     )
     parser.add_argument(
+        "--retry-failures",
+        nargs="+",
+        default=["runtime_error"],
+        choices=["runtime_error", "timeout", "budget_exceeded", "stuck_loop", "test_failed"],
+        help="Failure categories to re-run when --resume is set (default: runtime_error)",
+    )
+    parser.add_argument(
         "--simulate",
         action="store_true",
         help="Run offline prefix-cache-aware simulation exercising real tools and pytest verification",
@@ -782,6 +796,7 @@ def main(argv: list[str] | None = None) -> int:
             docker_memory=args.docker_memory,
             docker_image_override=args.docker_image_override,
             resume=args.resume,
+            retry_categories=set(args.retry_failures),
         )
     )
     mode_label = "simulated-prefix-cache" if args.simulate else "live-api"
