@@ -236,7 +236,8 @@ class GoogleGeminiAdapter:
             except asyncio.CancelledError:
                 stream.finish(make_error_message(request, "Request aborted", aborted=True))
             except Exception as exc:
-                stream.finish(make_error_message(request, f"Gemini stream error: {exc}"))
+                detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                stream.finish(make_error_message(request, f"Gemini stream error: {detail}"))
             finally:
                 if owns_client:
                     await http.aclose()

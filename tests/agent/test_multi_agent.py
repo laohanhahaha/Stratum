@@ -403,3 +403,32 @@ async def test_subagent_budget_exceeded_recovers_partial_findings(tmp_path: Path
     assert "[PARTIAL FALLBACK:" in rec.summary
     assert "clues.py" in rec.summary
     assert "SECRET_BUG_MARKER" in rec.summary
+
+
+@pytest.mark.asyncio
+async def test_subagent_budget_exceeded_recovers_findings_even_with_pre_tool_chatter(tmp_path: Path) -> None:
+    (tmp_path / "clues.py").write_text("SECRET_BUG_MARKER = 99\n", encoding="utf-8")
+
+    def _chatty_tool_handler(_req: LLMRequest, idx: int) -> AssistantMessage:
+        # Emits pre-tool text alongside the tool call (common in reasoning models) before hitting max_turns=1
+        return AssistantMessage(
+            content=(
+                TextContent(text="I will read clues.py first to inspect the marker."),
+                ToolCallContent(id=f"tc_{idx}", name="read", arguments={"path": "clues.py"}),
+            ),
+            provider="faux",
+            model="multi-test",
+            api="faux",
+            usage=compute_usage(input_tokens=100, output_tokens=20),
+            stop_reason="tool_use",
+        )
+
+    parent, _ = _make_parent_agent(tmp_path, _chatty_tool_handler)
+    orch = SubagentOrchestrator(parent)
+
+    rec = await orch.run_task(SubagentTaskSpec(role="explorer", task="Find the marker", max_turns=1))
+    assert rec.status == "budget_exceeded"
+    assert rec.partial_fallback_used is True
+    assert "[PARTIAL FALLBACK:" in rec.summary
+    assert "SECRET_BUG_MARKER = 99" in rec.summary
+    assert "Last assistant note:" in rec.summary

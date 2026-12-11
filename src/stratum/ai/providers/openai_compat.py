@@ -222,7 +222,9 @@ class OpenAICompletionsAdapter:
             }
             payload = build_completions_payload(request)
             owns_client = client is None
-            http = client or httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=30.0))
+            http = client or httpx.AsyncClient(
+                timeout=httpx.Timeout(300.0 if request.model.supports_reasoning else 180.0, connect=30.0)
+            )
 
             text_parts: list[str] = []
             thinking_parts: list[str] = []
@@ -338,7 +340,8 @@ class OpenAICompletionsAdapter:
             except asyncio.CancelledError:
                 stream.finish(make_error_message(request, "Request aborted", aborted=True))
             except Exception as exc:
-                stream.finish(make_error_message(request, f"OpenAI completions error: {exc}"))
+                detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                stream.finish(make_error_message(request, f"OpenAI completions error: {detail}"))
             finally:
                 if owns_client:
                     await http.aclose()
@@ -374,7 +377,9 @@ class OpenAIResponsesAdapter:
             }
             payload = build_responses_payload(request)
             owns_client = client is None
-            http = client or httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=30.0))
+            http = client or httpx.AsyncClient(
+                timeout=httpx.Timeout(300.0 if request.model.supports_reasoning else 180.0, connect=30.0)
+            )
 
             text_parts: list[str] = []
             thinking_parts: list[str] = []
@@ -494,7 +499,8 @@ class OpenAIResponsesAdapter:
             except asyncio.CancelledError:
                 stream.finish(make_error_message(request, "Request aborted", aborted=True))
             except Exception as exc:
-                stream.finish(make_error_message(request, f"OpenAI responses error: {exc}"))
+                detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                stream.finish(make_error_message(request, f"OpenAI responses error: {detail}"))
             finally:
                 if owns_client:
                     await http.aclose()

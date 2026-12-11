@@ -22,7 +22,21 @@ from .types import (
 )
 
 HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
-TRANSIENT_MARKERS = ("timeout", "timed out", "connection", "remoteprotocolerror", "temporarily unavailable")
+TRANSIENT_MARKERS = (
+    "timeout",
+    "timed out",
+    "connection",
+    "connecterror",
+    "readerror",
+    "writeerror",
+    "remoteprotocolerror",
+    "protocolerror",
+    "temporarily unavailable",
+    "server disconnected",
+    "incomplete chunked read",
+    "broken pipe",
+    "reset by peer",
+)
 
 
 @dataclass(frozen=True, slots=True)

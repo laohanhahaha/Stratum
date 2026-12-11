@@ -518,15 +518,21 @@ class SubagentOrchestrator:
         self._ctx.usage_ledger.record(f"subagent:{spec.role}", usage)
         duration_ms = int((time.monotonic() - start_monotonic) * 1000)
         partial_fallback_used = False
-        if last_assistant_text:
-            summary_body = last_assistant_text
-        elif status != "completed":
-            summary_body = self._extract_partial_findings(
+        if status != "completed":
+            # Non-completed runs (budget_exceeded/error/cancelled) always recover
+            # tool findings so pre-tool chatter never hides actual tool results.
+            recovered = self._extract_partial_findings(
                 child_session_mgr,
                 status=status,
                 error_msg=error_msg,
             )
+            if last_assistant_text:
+                summary_body = f"{recovered}\nLast assistant note: {last_assistant_text[:400]}"
+            else:
+                summary_body = recovered
             partial_fallback_used = True
+        elif last_assistant_text:
+            summary_body = last_assistant_text
         else:
             summary_body = error_msg or "(subagent produced no text output)"
 

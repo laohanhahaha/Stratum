@@ -117,6 +117,58 @@ async def test_stream_with_retry_handles_429_fallback_and_stops_on_401() -> None
 
 
 @pytest.mark.asyncio
+async def test_stream_with_retry_retries_typed_httpx_network_exceptions() -> None:
+    """Empty-message httpx exceptions (e.g. ReadTimeout / ReadError) still carry class names and retry."""
+    primary = _model("primary")
+    attempts = 0
+
+    def _handler(_req: LLMRequest, _idx: int) -> AssistantMessage:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return AssistantMessage(
+                content=(),
+                provider="faux",
+                model="primary",
+                api="faux",
+                stop_reason="error",
+                error_message="OpenAI completions error: ReadTimeout",
+            )
+        if attempts == 2:
+            return AssistantMessage(
+                content=(),
+                provider="faux",
+                model="primary",
+                api="faux",
+                stop_reason="error",
+                error_message="OpenAI completions error: ReadError",
+            )
+        return AssistantMessage(
+            content=(TextContent(text="Recovered after transient httpx errors"),),
+            provider="faux",
+            model="primary",
+            api="faux",
+            stop_reason="stop",
+        )
+
+    reg = ProviderRegistry()
+    reg.register("faux", FauxProvider(handler=_handler))
+
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
+    stream = stream_with_retry(
+        reg,
+        LLMRequest(model=primary, messages=[UserMessage(content="hi")]),
+        retry_config=RetryConfig(max_retries=3, base_delay_sec=0.0, jitter_ratio=0.0),
+        sleep_fn=_no_sleep,
+    )
+    msg = await stream.result()
+    assert msg.stop_reason == "stop"
+    assert attempts == 3
+
+
+@pytest.mark.asyncio
 async def test_budget_guard_detects_stuck_loop_and_cost_cap(tmp_path: Path) -> None:
     model = _model()
 
