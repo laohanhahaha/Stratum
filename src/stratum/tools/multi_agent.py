@@ -6,8 +6,9 @@ import asyncio
 from collections.abc import Mapping
 from typing import Any, ClassVar, cast
 
+from stratum.agent.hooks import BaseHarnessHook
 from stratum.agent.multi_agent import (
-    ROLE_SPECS,
+    RoleRegistry,
     SubagentEventSink,
     SubagentOrchestrator,
     SubagentRole,
@@ -16,7 +17,7 @@ from stratum.agent.multi_agent import (
 )
 from stratum.agent.runtime import AgentSession
 from stratum.agent.types import AgentToolResult
-from stratum.ai.types import CacheBreakpoint, ModelSpec, SystemBlock
+from stratum.ai.types import ModelSpec
 
 MULTI_AGENT_COORDINATOR_GUIDANCE = (
     "Multi-Agent Delegation Policy (REQUIRED):\n"
@@ -40,10 +41,10 @@ def _format_record(rec: SubagentRunRecord) -> str:
     return f"{header}\n{rec.summary}"
 
 
-def _parse_task_spec(raw: dict[str, Any]) -> SubagentTaskSpec:
+def _parse_task_spec(raw: dict[str, Any], registry: RoleRegistry) -> SubagentTaskSpec:
     role_raw = str(raw.get("role", "")).strip()
-    if role_raw not in ROLE_SPECS:
-        valid = ", ".join(sorted(ROLE_SPECS))
+    if role_raw not in registry:
+        valid = ", ".join(sorted(registry.names()))
         raise ValueError(f"Invalid role '{role_raw}'. Must be one of: {valid}")
     task_raw = str(raw.get("task", "")).strip()
     if not task_raw:
@@ -104,7 +105,7 @@ class DelegateTaskTool:
         cancel_event: asyncio.Event | None = None,
     ) -> AgentToolResult:
         try:
-            spec = _parse_task_spec(args)
+            spec = _parse_task_spec(args, self.orchestrator.role_registry)
             rec = await self.orchestrator.run_task(spec, cancel_event=cancel_event)
         except Exception as exc:
             return AgentToolResult.text(f"delegate_task failed: {exc}", is_error=True)
@@ -160,7 +161,11 @@ class DelegateParallelTool:
             return AgentToolResult.text("delegate_parallel requires a non-empty 'tasks' array.", is_error=True)
 
         try:
-            specs = [_parse_task_spec(item) for item in raw_tasks if isinstance(item, dict)]
+            specs = [
+                _parse_task_spec(item, self.orchestrator.role_registry)
+                for item in raw_tasks
+                if isinstance(item, dict)
+            ]
             if len(specs) != len(raw_tasks):
                 raise ValueError("Every item in 'tasks' must be an object with 'role' and 'task'.")
             records = await self.orchestrator.run_parallel(specs, cancel_event=cancel_event)
@@ -182,6 +187,51 @@ class DelegateParallelTool:
         )
 
 
+class MultiAgentHook(BaseHarnessHook):
+    """Pluggable Subagent-as-Tool hook: attaches delegation tools and static guidance via on_setup."""
+
+    name = "multi_agent"
+    priority = 40
+
+    def __init__(
+        self,
+        *,
+        max_concurrency: int = 3,
+        event_sink: SubagentEventSink | None = None,
+        model_override: ModelSpec | None = None,
+        role_models: Mapping[SubagentRole, ModelSpec] | None = None,
+        auto_heterogeneous_routing: bool = False,
+        role_registry: RoleRegistry | None = None,
+        inject_guidance: bool = True,
+    ) -> None:
+        self.max_concurrency = max_concurrency
+        self.event_sink = event_sink
+        self.model_override = model_override
+        self.role_models = role_models
+        self.auto_heterogeneous_routing = auto_heterogeneous_routing
+        self.role_registry = role_registry
+        self.inject_guidance = inject_guidance
+        self.orchestrator: SubagentOrchestrator | None = None
+
+    def on_setup(self, session: AgentSession) -> None:
+        orchestrator = SubagentOrchestrator(
+            session.runtime_context(),
+            max_concurrency=self.max_concurrency,
+            event_sink=self.event_sink,
+            model_override=self.model_override,
+            role_models=self.role_models,
+            auto_heterogeneous_routing=self.auto_heterogeneous_routing,
+            role_registry=self.role_registry,
+        )
+        self.orchestrator = orchestrator
+        existing = {t.name for t in session.tools}
+        for tool in (DelegateTaskTool(orchestrator), DelegateParallelTool(orchestrator)):
+            if tool.name not in existing:
+                session.tools.append(tool)
+        if self.inject_guidance:
+            session.append_static_guidance(MULTI_AGENT_COORDINATOR_GUIDANCE)
+
+
 def attach_multi_agent(
     agent: AgentSession,
     *,
@@ -190,24 +240,19 @@ def attach_multi_agent(
     model_override: ModelSpec | None = None,
     role_models: Mapping[SubagentRole, ModelSpec] | None = None,
     auto_heterogeneous_routing: bool = False,
+    role_registry: RoleRegistry | None = None,
     inject_guidance: bool = True,
 ) -> SubagentOrchestrator:
-    """Attach a SubagentOrchestrator and register delegate_task / delegate_parallel on `agent`."""
-    orchestrator = SubagentOrchestrator(
-        agent,
+    """Attach a pluggable MultiAgentHook and return its SubagentOrchestrator."""
+    hook = MultiAgentHook(
         max_concurrency=max_concurrency,
         event_sink=event_sink,
         model_override=model_override,
         role_models=role_models,
         auto_heterogeneous_routing=auto_heterogeneous_routing,
+        role_registry=role_registry,
+        inject_guidance=inject_guidance,
     )
-    agent.tools.extend([DelegateTaskTool(orchestrator), DelegateParallelTool(orchestrator)])
-    if inject_guidance and MULTI_AGENT_COORDINATOR_GUIDANCE not in agent.static_system_prompt:
-        agent.static_system_prompt = f"{agent.static_system_prompt}\n\n{MULTI_AGENT_COORDINATOR_GUIDANCE}"
-        agent.system_blocks = [
-            SystemBlock(
-                text=agent.static_system_prompt,
-                cache_breakpoint=CacheBreakpoint(zone="static_prefix", ttl="short"),
-            )
-        ]
-    return orchestrator
+    agent.add_hook(hook)
+    assert hook.orchestrator is not None
+    return hook.orchestrator

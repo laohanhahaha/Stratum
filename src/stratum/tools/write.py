@@ -79,5 +79,6 @@ class WriteTool:
                 "lines": line_count,
                 "bytes": byte_count,
                 "diagnostics_count": diag_count,
+                "diagnostics_checked": self.enable_diagnostics,
             },
         )

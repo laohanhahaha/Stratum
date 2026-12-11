@@ -177,13 +177,12 @@ class WorkspacePolicyGuard:
         if ev.decision == "allow":
             return None
         if ev.decision == "deny":
-            return BeforeToolCallResult(block=True, reason=ev.reason)
+            return BeforeToolCallResult.deny(ev.reason)
 
         # decision == "confirm"
         if self.approval_callback is None:
-            return BeforeToolCallResult(
-                block=True,
-                reason=f"{ev.reason} (no approval handler configured)",
+            return BeforeToolCallResult.require_approval(
+                f"{ev.reason} (no approval handler configured)"
             )
 
         req = ApprovalRequest(
@@ -196,4 +195,4 @@ class WorkspacePolicyGuard:
             approved = await approved
         if approved:
             return None
-        return BeforeToolCallResult(block=True, reason=f"User denied tool call: {ev.reason}")
+        return BeforeToolCallResult.deny(f"User denied tool call: {ev.reason}")

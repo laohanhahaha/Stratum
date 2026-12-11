@@ -17,7 +17,7 @@ from stratum.session.entries import MessageEntry
 from stratum.session.store import SessionManager
 
 from .budget import BudgetConfig
-from .runtime import AgentSession
+from .runtime import AgentSession, RuntimeContext
 from .types import (
     AgentTool,
     BeforeToolCallResult,
@@ -27,7 +27,8 @@ from .types import (
     TurnEndEvent,
 )
 
-SubagentRole = Literal["explorer", "reviewer", "coder"]
+BuiltInSubagentRole = Literal["explorer", "reviewer", "coder"]
+SubagentRole = str
 SubagentStatus = Literal["completed", "error", "budget_exceeded", "cancelled"]
 SubagentEventSink = Callable[[dict[str, Any]], Awaitable[None] | None]
 
@@ -172,24 +173,54 @@ class SubagentRunRecord:
         }
 
 
+class RoleRegistry:
+    """Declarative registry of subagent role contracts (extensible for custom/domain experts)."""
+
+    def __init__(self, specs: Mapping[str, AgentRoleSpec] | None = None) -> None:
+        self._specs: dict[str, AgentRoleSpec] = dict(specs) if specs is not None else dict(ROLE_SPECS)
+
+    @classmethod
+    def default(cls) -> RoleRegistry:
+        return cls(ROLE_SPECS)
+
+    def register(self, spec: AgentRoleSpec) -> None:
+        self._specs[spec.role] = spec
+
+    def get(self, role: str) -> AgentRoleSpec | None:
+        return self._specs.get(role)
+
+    def names(self) -> tuple[str, ...]:
+        return tuple(self._specs.keys())
+
+    def render_directory(self) -> str:
+        lines = ["Available subagent roles:"]
+        for spec in self._specs.values():
+            mode = "mutating" if spec.can_mutate_workspace else "read-only"
+            lines.append(f"- {spec.role} ({mode}): {spec.description}")
+        return "\n".join(lines)
+
+    def __contains__(self, role: object) -> bool:
+        return isinstance(role, str) and role in self._specs
+
+
 class SubagentOrchestrator:
     """
-    Spawns and coordinates context-isolated subagents on behalf of a parent AgentSession.
+    Spawns and coordinates context-isolated subagents via a narrow RuntimeContext facade.
 
     Key engineering guarantees:
     1. Context isolation: each subagent runs in an ephemeral SessionManager so exploratory
        tool noise never pollutes the Coordinator's prompt cache.
-    2. Least privilege: tool allowlists are physically enforced per role (explorer has no write/edit/bash).
-    3. Recursion guard: child sessions never receive delegation tools (depth capped at `max_depth`).
+    2. Least privilege: tool allowlists are physically enforced per role via RoleRegistry.
+    3. Recursion guard: child sessions never receive delegation tools.
     4. Write serialization: read-only roles fan out concurrently up to `max_concurrency`, while
-       mutating `coder` runs acquire a lock and anchor file checkpoints to the parent session leaf.
-    5. Shared cancellation & observability: parent `cancel_event` stops all active subagents, and
-       lifecycle events stream to `event_sink`.
+       mutating roles acquire a write lock and anchor file checkpoints to the parent session leaf.
+    5. Shared accounting & cancellation: subagent usage records into RuntimeContext.usage_ledger
+       and parent `cancel_event` stops all active subagents.
     """
 
     def __init__(
         self,
-        parent: AgentSession,
+        parent_or_ctx: AgentSession | RuntimeContext,
         *,
         max_concurrency: int = 3,
         max_parallel_tasks: int = 4,
@@ -199,8 +230,13 @@ class SubagentOrchestrator:
         model_override: ModelSpec | None = None,
         role_models: Mapping[SubagentRole, ModelSpec] | None = None,
         auto_heterogeneous_routing: bool = False,
+        role_registry: RoleRegistry | None = None,
     ) -> None:
-        self.parent = parent
+        if isinstance(parent_or_ctx, RuntimeContext):
+            self._ctx = parent_or_ctx
+        else:
+            self._ctx = parent_or_ctx.runtime_context()
+        self.role_registry = role_registry or RoleRegistry.default()
         self.max_concurrency = max(1, max_concurrency)
         self.max_parallel_tasks = max(1, max_parallel_tasks)
         self.max_summary_chars = max(500, max_summary_chars)
@@ -218,16 +254,17 @@ class SubagentOrchestrator:
         Choose the model for a subagent role:
         1. Explicit per-role `role_models[role]`
         2. Global `model_override`
-        3. Automatic heterogeneous routing (`explorer`/`reviewer` -> cheaper fast sibling model)
+        3. Automatic heterogeneous routing (read-only scout roles -> cheaper fast sibling model)
         4. Parent Coordinator model
         """
         if role in self.role_models:
             return self.role_models[role]
         if self.model_override is not None:
             return self.model_override
-        if self.auto_heterogeneous_routing and role in ("explorer", "reviewer"):
-            return default_scout_model_for(self.parent.model)
-        return self.parent.model
+        spec = self.role_registry.get(role)
+        if self.auto_heterogeneous_routing and spec is not None and not spec.can_mutate_workspace:
+            return default_scout_model_for(self._ctx.model)
+        return self._ctx.model
 
     async def _emit(self, payload: dict[str, Any]) -> None:
         if self.event_sink is None:
@@ -239,7 +276,7 @@ class SubagentOrchestrator:
     def _select_tools(self, spec: AgentRoleSpec) -> list[AgentTool]:
         """Filter parent's tools to the role allowlist and strip all delegation tools (recursion guard)."""
         selected: list[AgentTool] = []
-        for tool in self.parent.tools:
+        for tool in self._ctx.get_tools():
             if tool.name in DELEGATION_TOOL_NAMES:
                 continue
             if tool.name in spec.allowed_tools:
@@ -311,10 +348,11 @@ class SubagentOrchestrator:
         *,
         cancel_event: asyncio.Event | None = None,
     ) -> SubagentRunRecord:
-        if task_spec.role not in ROLE_SPECS:
-            raise ValueError(f"Unknown subagent role '{task_spec.role}'. Choose from: {', '.join(ROLE_SPECS)}")
-
-        spec = ROLE_SPECS[task_spec.role]
+        spec = self.role_registry.get(task_spec.role)
+        if spec is None:
+            raise ValueError(
+                f"Unknown subagent role '{task_spec.role}'. Choose from: {', '.join(self.role_registry.names())}"
+            )
         run_id = f"sub_{uuid.uuid4().hex[:8]}"
         t0 = time.monotonic()
 
@@ -385,26 +423,19 @@ class SubagentOrchestrator:
             )
 
         max_turns = max(1, min(task_spec.max_turns or spec.default_max_turns, 20))
-        child_session_mgr = SessionManager.in_memory(cwd=self.parent.session.header.cwd)
+        child_session_mgr = SessionManager.in_memory(cwd=str(self._ctx.cwd))
         child_tools = self._select_tools(spec)
-        parent_anchor_id = self.parent.session.leaf_id
+        parent_anchor_id = self._ctx.get_leaf_id()
 
         async def _child_before_tool(
             _assistant_msg: AssistantMessage,
             tool_call: ToolCallContent,
         ) -> BeforeToolCallResult | None:
-            # Anchor coder file mutations to the PARENT session leaf so parent /rollback reverts them atomically
-            if (
-                spec.can_mutate_workspace
-                and self.parent.checkpoint_manager is not None
-                and tool_call.name in ("write", "edit")
-            ):
+            # Anchor mutating file writes to the PARENT session leaf so parent /rollback reverts them atomically
+            if spec.can_mutate_workspace and tool_call.name in ("write", "edit"):
                 raw_path = tool_call.arguments.get("path")
                 if isinstance(raw_path, str) and raw_path.strip():
-                    self.parent.checkpoint_manager.capture_before_write(
-                        raw_path.strip(),
-                        anchor_entry_id=parent_anchor_id,
-                    )
+                    self._ctx.capture_checkpoint(raw_path.strip(), parent_anchor_id)
             return None
 
         child_agent = AgentSession(
@@ -412,10 +443,10 @@ class SubagentOrchestrator:
             session=child_session_mgr,
             tools=child_tools,
             system_prompt=spec.system_prompt,
-            registry=self.parent.registry,
-            api_key=self.parent.api_key,
-            cache_retention=self.parent.cache_retention,
-            thinking_level=self.parent.thinking_level,
+            registry=self._ctx.registry,
+            api_key=self._ctx.api_key,
+            cache_retention=self._ctx.cache_retention,
+            thinking_level=self._ctx.thinking_level,
             tool_execution_mode="parallel",
             max_turns=max_turns,
             budget_config=BudgetConfig(
@@ -423,11 +454,11 @@ class SubagentOrchestrator:
                 max_wall_time_sec=self.default_wall_time_sec,
                 max_consecutive_identical_errors=3,
             ),
-            retry_config=self.parent.retry_config,
-            fallback_models=self.parent.fallback_models,
-            policy_guard=self.parent.policy_guard,
+            retry_config=self._ctx.retry_config,
+            fallback_models=self._ctx.fallback_models,
+            policy_guard=self._ctx.policy_guard,
             checkpoint_manager=None,  # Handled via _child_before_tool anchored to parent leaf
-            skill_registry=self.parent.skill_registry,
+            skill_registry=self._ctx.skill_registry,
             masking_policy=MaskingPolicy(enabled=True),
             inject_repo_map=False,
             before_tool_call=_child_before_tool,
@@ -484,6 +515,7 @@ class SubagentOrchestrator:
             status = "cancelled"
 
         usage = child_agent.cumulative_usage()
+        self._ctx.usage_ledger.record(f"subagent:{spec.role}", usage)
         duration_ms = int((time.monotonic() - start_monotonic) * 1000)
         partial_fallback_used = False
         if last_assistant_text:

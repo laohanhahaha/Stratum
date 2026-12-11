@@ -69,11 +69,16 @@ async def _execute_single_tool(
 
     if config.before_tool_call is not None:
         decision = await _maybe_await(config.before_tool_call(assistant_message, tool_call))
-        if decision is not None and decision.block:
+        if decision is not None and decision.should_block:
+            eff_decision = decision.effective_decision
             blocked_res = AgentToolResult.text(
                 decision.reason or f"Tool call '{tool_call.name}' blocked by policy.",
                 is_error=True,
-                details={"blocked": True},
+                details={
+                    "blocked": True,
+                    "decision": eff_decision,
+                    "requires_approval": eff_decision == "require_approval",
+                },
             )
             await _maybe_await(emit(ToolExecutionEndEvent(tool_call=tool_call, result=blocked_res)))
             return ToolResultMessage(

@@ -59,10 +59,36 @@ def tool_to_schema(tool: AgentTool) -> ToolSchema:
     return ToolSchema(name=tool.name, description=tool.description, parameters=tool.parameters)
 
 
+ToolDecisionKind = Literal["allow", "deny", "require_approval"]
+
+
 @dataclass(frozen=True, slots=True)
 class BeforeToolCallResult:
     block: bool = False
     reason: str | None = None
+    decision: ToolDecisionKind | None = None
+
+    @property
+    def effective_decision(self) -> ToolDecisionKind:
+        if self.decision is not None:
+            return self.decision
+        return "deny" if self.block else "allow"
+
+    @property
+    def should_block(self) -> bool:
+        return self.block or self.effective_decision in ("deny", "require_approval")
+
+    @classmethod
+    def allow(cls) -> BeforeToolCallResult:
+        return cls(block=False, decision="allow")
+
+    @classmethod
+    def deny(cls, reason: str) -> BeforeToolCallResult:
+        return cls(block=True, reason=reason, decision="deny")
+
+    @classmethod
+    def require_approval(cls, reason: str) -> BeforeToolCallResult:
+        return cls(block=True, reason=reason, decision="require_approval")
 
 
 @dataclass(frozen=True, slots=True)

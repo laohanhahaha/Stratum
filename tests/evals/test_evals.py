@@ -426,3 +426,73 @@ def test_polyglot_swebench_pro_verify_command_extraction() -> None:
     )
     assert "tests/unit/utils/test_version.py::TestModuleVersions::test_version_attribute[VERSION-0]" in py_task.verify_command
     assert "test_blockutils.py" not in py_task.verify_command
+
+
+def test_resume_retries_runtime_and_zero_token_api_errors(tmp_path: Path) -> None:
+    from evals.runner import _load_resume_metrics
+
+    report = {
+        "mode": "live-api",
+        "model": "deepseek/deepseek-flash",
+        "runs": [
+            {
+                "task_id": "t_pass",
+                "config_name": "multi_agent_same",
+                "passed": True,
+                "turns": 10,
+                "tool_calls": 12,
+                "peak_prompt_tokens": 5000,
+                "total_prompt_tokens": 20000,
+                "cache_read_tokens": 18000,
+                "cache_hit_rate": 0.9,
+                "missed_tokens": 0,
+                "missed_cost_usd": 0.0,
+                "epoch_collapses": 0,
+                "compactions": 0,
+                "total_cost_usd": 0.01,
+                "duration_sec": 30.0,
+                "failure_category": "none",
+            },
+            {
+                "task_id": "t_zero_tok",
+                "config_name": "multi_agent_same",
+                "passed": False,
+                "turns": 1,
+                "tool_calls": 0,
+                "peak_prompt_tokens": 0,
+                "total_prompt_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_hit_rate": 0.0,
+                "missed_tokens": 0,
+                "missed_cost_usd": 0.0,
+                "epoch_collapses": 0,
+                "compactions": 0,
+                "total_cost_usd": 0.0,
+                "duration_sec": 5.0,
+                "failure_category": "test_failed",
+            },
+            {
+                "task_id": "t_real_fail",
+                "config_name": "multi_agent_same",
+                "passed": False,
+                "turns": 15,
+                "tool_calls": 20,
+                "peak_prompt_tokens": 8000,
+                "total_prompt_tokens": 40000,
+                "cache_read_tokens": 35000,
+                "cache_hit_rate": 0.875,
+                "missed_tokens": 0,
+                "missed_cost_usd": 0.0,
+                "epoch_collapses": 0,
+                "compactions": 0,
+                "total_cost_usd": 0.02,
+                "duration_sec": 90.0,
+                "failure_category": "test_failed",
+            },
+        ],
+    }
+    (tmp_path / "latest.json").write_text(json.dumps(report), encoding="utf-8")
+    loaded = _load_resume_metrics(tmp_path, retry_categories={"runtime_error"})
+    assert ("t_pass", "multi_agent_same") in loaded
+    assert ("t_real_fail", "multi_agent_same") in loaded
+    assert ("t_zero_tok", "multi_agent_same") not in loaded

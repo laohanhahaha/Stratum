@@ -15,6 +15,8 @@ from stratum.agent import (
     AgentSession,
     BudgetConfig,
     BudgetExceededEvent,
+    DiffDiagnosticsHook,
+    HarnessHook,
     SubagentOrchestrator,
     SubagentRole,
     default_scout_model_for,
@@ -382,10 +384,13 @@ async def run_single_eval(
         tools = create_default_tools(
             workspace,
             include_semantic=cfg.include_semantic_tools,
-            enable_diagnostics=cfg.enable_diagnostics,
+            enable_diagnostics=False,
             sandbox=task_sandbox,
             session=session_mgr if (cfg.masking_policy.enabled or cfg.include_semantic_tools) else None,
         )
+        eval_hooks: list[HarnessHook] = []
+        if cfg.enable_diagnostics:
+            eval_hooks.append(DiffDiagnosticsHook(workspace))
         agent = AgentSession(
             model=run_model,
             session=session_mgr,
@@ -401,6 +406,7 @@ async def run_single_eval(
             max_turns=max_turns,
             budget_config=BudgetConfig(max_turns=max_turns, max_consecutive_identical_errors=3),
             checkpoint_manager=CheckpointManager(workspace),
+            hooks=eval_hooks,
         )
 
         orchestrator: SubagentOrchestrator | None = None
@@ -485,6 +491,9 @@ async def run_single_eval(
         sub_tokens = int(sub_totals.get("total_tokens", 0))
         sub_cost = float(sub_totals.get("total_cost_usd", 0.0))
 
+        if not passed and error_str is None and assistant_msgs and assistant_msgs[-1].stop_reason == "error":
+            error_str = assistant_msgs[-1].error_message or "LLM provider returned stop_reason=error"
+
         failure_category = _classify_failure(
             passed=passed,
             timed_out=timed_out,
@@ -541,6 +550,14 @@ def _load_resume_metrics(
         if not isinstance(item, dict):
             continue
         if not item.get("passed") and item.get("failure_category") in skip_retry:
+            continue
+        # Legacy reports before stop_reason="error" attribution recorded 0-token API errors as test_failed
+        if (
+            "runtime_error" in skip_retry
+            and not item.get("passed")
+            and int(item.get("total_prompt_tokens", 0)) == 0
+            and int(item.get("turns", 0)) <= 1
+        ):
             continue
         try:
             m = TaskRunMetrics(

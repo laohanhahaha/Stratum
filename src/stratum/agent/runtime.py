@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import platform
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,7 +34,6 @@ from stratum.context.compaction import (
     prepare_compaction,
     resolve_effective_context_window,
     run_compaction,
-    should_compact,
 )
 from stratum.context.file_tracker import FileVersionTracker
 from stratum.context.observation_masker import MaskingPolicy, plan_epoch_collapse
@@ -57,12 +55,23 @@ from stratum.session.store import SessionManager
 from stratum.skills.loader import SkillRegistry
 
 from .budget import BudgetConfig
+from .hooks import (
+    CallbackHook,
+    CheckpointHook,
+    ContextGovernanceHook,
+    HarnessHook,
+    HookPipeline,
+    PolicyHook,
+    UsageLedger,
+)
 from .loop import agent_loop
 from .types import (
     AfterToolCallHook,
+    AfterToolCallResult,
     AgentEvent,
     AgentLoopConfig,
     AgentTool,
+    AgentToolResult,
     BeforeToolCallHook,
     BeforeToolCallResult,
     BuildRequestHook,
@@ -86,6 +95,29 @@ DEFAULT_SYSTEM_PROMPT = (
     "Use tools to inspect files before editing, keep changes minimal and verified, "
     f"and explain concrete results concisely. {_OS_HINT}"
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeContext:
+    """
+    Narrow read-only facade exposed to extensions (e.g. SubagentOrchestrator) so plugins
+    never reach directly into AgentSession internals.
+    """
+
+    cwd: Path
+    model: ModelSpec
+    registry: ProviderRegistry
+    api_key: str | None
+    cache_retention: CacheRetention
+    thinking_level: ThinkingLevel
+    retry_config: RetryConfig | None
+    fallback_models: tuple[ModelSpec, ...]
+    get_tools: Callable[[], Sequence[AgentTool]]
+    policy_guard: WorkspacePolicyGuard | None
+    skill_registry: SkillRegistry | None
+    usage_ledger: UsageLedger
+    get_leaf_id: Callable[[], str | None]
+    capture_checkpoint: Callable[[str, str | None], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +167,8 @@ class AgentSession:
         build_request: BuildRequestHook | None = None,
         before_tool_call: BeforeToolCallHook | None = None,
         after_tool_call: AfterToolCallHook | None = None,
+        hooks: Sequence[HarnessHook] = (),
+        usage_ledger: UsageLedger | None = None,
     ) -> None:
         self.model = model
         self.summary_model = summary_model
@@ -170,6 +204,70 @@ class AgentSession:
         self.build_request = build_request
         self.before_tool_call = before_tool_call
         self.after_tool_call = after_tool_call
+        self.usage_ledger = usage_ledger or UsageLedger()
+
+        # Assemble ordered HookPipeline from built-in policies + caller hooks
+        initial_hooks: list[HarnessHook] = [ContextGovernanceHook()]
+        if policy_guard is not None:
+            initial_hooks.append(PolicyHook(policy_guard))
+        if before_tool_call is not None or after_tool_call is not None:
+            initial_hooks.append(
+                CallbackHook(
+                    before_tool_call=before_tool_call,
+                    after_tool_call=after_tool_call,
+                )
+            )
+        if checkpoint_manager is not None:
+            initial_hooks.append(CheckpointHook(checkpoint_manager, lambda: self.session.leaf_id))
+        initial_hooks.extend(hooks)
+        self.hooks = HookPipeline(initial_hooks)
+        self.hooks.run_setup(self)
+
+    def add_hook(self, hook: HarnessHook) -> None:
+        """Register a HarnessHook dynamically and invoke its `on_setup` hook."""
+        self.hooks.add(hook)
+        hook.on_setup(self)
+
+    def remove_hook(self, name: str) -> bool:
+        """Unregister a HarnessHook by name."""
+        return self.hooks.remove(name)
+
+    def append_static_guidance(self, text: str) -> None:
+        """Idempotently append static policy/guidance text into Zone A without breaking cache layout."""
+        snippet = text.strip()
+        if not snippet or snippet in self.static_system_prompt:
+            return
+        self.static_system_prompt = f"{self.static_system_prompt}\n\n{snippet}"
+        self.system_blocks = [
+            SystemBlock(
+                text=self.static_system_prompt,
+                cache_breakpoint=CacheBreakpoint(zone="static_prefix", ttl="short"),
+            )
+        ]
+
+    def runtime_context(self) -> RuntimeContext:
+        """Expose a narrow read-only RuntimeContext facade to extensions/subagents."""
+
+        def _capture_checkpoint(path: str, anchor_entry_id: str | None) -> None:
+            if self.checkpoint_manager is not None:
+                self.checkpoint_manager.capture_before_write(path, anchor_entry_id=anchor_entry_id)
+
+        return RuntimeContext(
+            cwd=Path(self.session.header.cwd),
+            model=self.model,
+            registry=self.registry,
+            api_key=self.api_key,
+            cache_retention=self.cache_retention,
+            thinking_level=self.thinking_level,
+            retry_config=self.retry_config,
+            fallback_models=self.fallback_models,
+            get_tools=lambda: tuple(self.tools),
+            policy_guard=self.policy_guard,
+            skill_registry=self.skill_registry,
+            usage_ledger=self.usage_ledger,
+            get_leaf_id=lambda: self.session.leaf_id,
+            capture_checkpoint=_capture_checkpoint,
+        )
 
     @property
     def active_messages(self) -> list[LLMMessage]:
@@ -473,52 +571,25 @@ class AgentSession:
             self.session.append_message(msg)
 
         async def _prepare_turn(
-            _messages: list[LLMMessage],
-            _cfg: AgentLoopConfig,
+            messages: list[LLMMessage],
+            cfg: AgentLoopConfig,
         ) -> list[LLMMessage] | None:
-            tool_schemas = [tool_to_schema(t) for t in self.tools]
-            effective_sys = self._effective_system_blocks()
-            # 1. Tiered context-threshold compaction takes precedence
-            if should_compact(
-                self.session.get_branch(),
-                self.model,
-                self.compaction_settings,
-                system_blocks=effective_sys,
-                tools=tool_schemas,
-            ):
-                comp = await self.compact(cancel_event=cancel_event)
-                if comp is not None:
-                    return self.active_messages
-            # 2. Otherwise check cost-break-even / telemetry-aware Epoch observation masking
-            collapsed = self.maybe_collapse_epoch()
-            if collapsed is not None:
-                return self.active_messages
-            return None
+            return await self.hooks.run_before_turn(self, messages, cfg, cancel_event=cancel_event)
 
         req_builder = self.build_request or self._build_default_request
 
-        async def _guarded_before_tool(
+        async def _before_tool(
             assistant_msg: AssistantMessage,
             tool_call: ToolCallContent,
         ) -> BeforeToolCallResult | None:
-            if self.policy_guard is not None:
-                pol = await self.policy_guard.before_tool_call(assistant_msg, tool_call)
-                if pol is not None and pol.block:
-                    return pol
-            if self.before_tool_call is not None:
-                user_res = self.before_tool_call(assistant_msg, tool_call)
-                if inspect.isawaitable(user_res):
-                    user_res = await user_res
-                if user_res is not None and user_res.block:
-                    return user_res
-            if self.checkpoint_manager is not None and tool_call.name in ("write", "edit"):
-                raw_path = tool_call.arguments.get("path")
-                if isinstance(raw_path, str) and raw_path.strip():
-                    self.checkpoint_manager.capture_before_write(
-                        raw_path.strip(),
-                        anchor_entry_id=self.session.leaf_id,
-                    )
-            return None
+            return await self.hooks.run_before_tool(assistant_msg, tool_call)
+
+        async def _after_tool(
+            assistant_msg: AssistantMessage,
+            tool_call: ToolCallContent,
+            result: AgentToolResult,
+        ) -> AfterToolCallResult | None:
+            return await self.hooks.run_after_tool(assistant_msg, tool_call, result)
 
         config = AgentLoopConfig(
             model=self.model,
@@ -536,14 +607,14 @@ class AgentSession:
             fallback_models=self.fallback_models,
             build_request=req_builder,
             prepare_next_turn=_prepare_turn,
-            before_tool_call=_guarded_before_tool,
-            after_tool_call=self.after_tool_call,
+            before_tool_call=_before_tool,
+            after_tool_call=_after_tool,
             on_message_complete=_persist,
         )
         return agent_loop([user_msg], history, config, cancel_event=cancel_event)
 
-    def cumulative_usage(self) -> Usage:
-        """Sum token usage and costs across all assistant messages on the current branch."""
+    def cumulative_usage(self, *, include_subagents: bool = False) -> Usage:
+        """Sum token usage and costs on the current branch (optionally including shared UsageLedger)."""
         in_tok = out_tok = cache_r = cache_w = reason = 0
         c_in = c_out = c_cr = c_cw = 0.0
         for entry in self.session.get_branch():
@@ -558,6 +629,17 @@ class AgentSession:
                 c_out += u.cost.output
                 c_cr += u.cost.cache_read
                 c_cw += u.cost.cache_write
+        if include_subagents:
+            ext = self.usage_ledger.total()
+            in_tok += ext.input_tokens
+            out_tok += ext.output_tokens
+            cache_r += ext.cache_read_tokens
+            cache_w += ext.cache_write_tokens
+            reason += ext.reasoning_tokens
+            c_in += ext.cost.input
+            c_out += ext.cost.output
+            c_cr += ext.cost.cache_read
+            c_cw += ext.cost.cache_write
         return Usage(
             input_tokens=in_tok,
             output_tokens=out_tok,

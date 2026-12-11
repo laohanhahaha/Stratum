@@ -108,5 +108,6 @@ class EditTool:
                 "replacements": occurrences if replace_all else 1,
                 "diff": diff_text,
                 "diagnostics_count": diag_count,
+                "diagnostics_checked": self.enable_diagnostics,
             },
         )

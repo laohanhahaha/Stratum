@@ -8,7 +8,12 @@ from stratum.skills.loader import SkillRegistry
 from .bash import BashTool
 from .edit import EditTool
 from .grep import GrepTool
-from .multi_agent import DelegateParallelTool, DelegateTaskTool, attach_multi_agent
+from .multi_agent import (
+    DelegateParallelTool,
+    DelegateTaskTool,
+    MultiAgentHook,
+    attach_multi_agent,
+)
 from .plan import PlanStep, PlanStepStatus, PlanTracker, UpdatePlanTool
 from .read import ReadTool
 from .semantic import FindReferencesTool, RepoMapTool, SymbolOutlineTool
@@ -59,6 +64,7 @@ __all__ = [
     "EditTool",
     "FindReferencesTool",
     "GrepTool",
+    "MultiAgentHook",
     "PlanStep",
     "PlanStepStatus",
     "PlanTracker",
