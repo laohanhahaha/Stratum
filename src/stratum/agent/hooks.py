@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -156,12 +157,21 @@ class BaseHarnessHook:
         return None
 
 
+HookDecisionObserver = Callable[[str, str, str, float, dict[str, Any]], None]
+
+
 class HookPipeline:
     """Stable priority-ordered chain of HarnessHooks with short-circuiting `before_tool`."""
 
-    def __init__(self, hooks: Sequence[HarnessHook] = ()) -> None:
+    def __init__(
+        self,
+        hooks: Sequence[HarnessHook] = (),
+        *,
+        on_hook_decision: HookDecisionObserver | None = None,
+    ) -> None:
         self._items: list[tuple[int, HarnessHook]] = []
         self._seq = 0
+        self.on_hook_decision: HookDecisionObserver | None = on_hook_decision
         for hook in hooks:
             self.add(hook)
 
@@ -203,10 +213,21 @@ class HookPipeline:
         current = messages
         changed = False
         for _, hook in self._items:
+            t0 = time.perf_counter()
             updated = await hook.before_turn(session, current, config, cancel_event=cancel_event)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if updated is not None:
+                prev_len = len(current)
                 current = list(updated)
                 changed = True
+                if self.on_hook_decision is not None:
+                    self.on_hook_decision(
+                        hook.name,
+                        "before_turn",
+                        "mutated",
+                        elapsed_ms,
+                        {"messages_before": prev_len, "messages_after": len(current)},
+                    )
         return current if changed else None
 
     async def run_before_tool(
@@ -215,8 +236,22 @@ class HookPipeline:
         tool_call: ToolCallContent,
     ) -> BeforeToolCallResult | None:
         for _, hook in self._items:
+            t0 = time.perf_counter()
             decision = await hook.before_tool(assistant_msg, tool_call)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if decision is not None and decision.should_block:
+                if self.on_hook_decision is not None:
+                    self.on_hook_decision(
+                        hook.name,
+                        "before_tool",
+                        "blocked",
+                        elapsed_ms,
+                        {
+                            "tool_name": tool_call.name,
+                            "decision": decision.effective_decision,
+                            "reason": decision.reason,
+                        },
+                    )
                 return decision
         return None
 
@@ -229,7 +264,9 @@ class HookPipeline:
         current = result
         changed = False
         for _, hook in self._items:
+            t0 = time.perf_counter()
             override = await hook.after_tool(assistant_msg, tool_call, current)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if override is not None:
                 current = AgentToolResult(
                     content=override.content if override.content is not None else current.content,
@@ -237,6 +274,18 @@ class HookPipeline:
                     details=override.details if override.details is not None else current.details,
                 )
                 changed = True
+                if self.on_hook_decision is not None:
+                    self.on_hook_decision(
+                        hook.name,
+                        "after_tool",
+                        "mutated",
+                        elapsed_ms,
+                        {
+                            "tool_name": tool_call.name,
+                            "is_error": current.is_error,
+                            "diagnostics_checked": bool(current.details.get("diagnostics_checked")),
+                        },
+                    )
         if not changed:
             return None
         return AfterToolCallResult(

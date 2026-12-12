@@ -7,6 +7,7 @@ import inspect
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -438,103 +439,142 @@ class SubagentOrchestrator:
                     self._ctx.capture_checkpoint(raw_path.strip(), parent_anchor_id)
             return None
 
-        child_agent = AgentSession(
-            model=child_model,
-            session=child_session_mgr,
-            tools=child_tools,
-            system_prompt=spec.system_prompt,
-            registry=self._ctx.registry,
-            api_key=self._ctx.api_key,
-            cache_retention=self._ctx.cache_retention,
-            thinking_level=self._ctx.thinking_level,
-            tool_execution_mode="parallel",
-            max_turns=max_turns,
-            budget_config=BudgetConfig(
-                max_turns=max_turns,
-                max_wall_time_sec=self.default_wall_time_sec,
-                max_consecutive_identical_errors=3,
-            ),
-            retry_config=self._ctx.retry_config,
-            fallback_models=self._ctx.fallback_models,
-            policy_guard=self._ctx.policy_guard,
-            checkpoint_manager=None,  # Handled via _child_before_tool anchored to parent leaf
-            skill_registry=self._ctx.skill_registry,
-            masking_policy=MaskingPolicy(enabled=True),
-            inject_repo_map=False,
-            before_tool_call=_child_before_tool,
+        trace = self._ctx.trace
+        sub_cm = (
+            trace.span(
+                "subagent",
+                "multi_agent",
+                spec.role,
+                attributes={
+                    "run_id": run_id,
+                    "role": spec.role,
+                    "model": child_model.key,
+                    "max_turns": max_turns,
+                    "focus_files": list(task_spec.focus_files),
+                    "task": task_spec.task[:240],
+                },
+            )
+            if trace is not None
+            else nullcontext(None)
         )
 
-        turns = 0
-        tool_calls = 0
-        status: SubagentStatus = "completed"
-        error_msg: str | None = None
-        last_assistant_text = ""
-
-        try:
-            stream = child_agent.prompt(self._build_child_prompt(task_spec), cancel_event=cancel_event)
-            async for ev in stream:
-                if isinstance(ev, ToolExecutionStartEvent):
-                    tool_calls += 1
-                    await self._emit(
-                        {
-                            "type": "subagent_tool",
-                            "run_id": run_id,
-                            "role": spec.role,
-                            "tool_name": ev.tool_call.name,
-                            "status": "running",
-                        }
-                    )
-                elif isinstance(ev, ToolExecutionEndEvent):
-                    await self._emit(
-                        {
-                            "type": "subagent_tool",
-                            "run_id": run_id,
-                            "role": spec.role,
-                            "tool_name": ev.tool_call.name,
-                            "status": "error" if ev.result.is_error else "ok",
-                        }
-                    )
-                elif isinstance(ev, TurnEndEvent):
-                    turns += 1
-                    if ev.assistant_message.text.strip():
-                        last_assistant_text = ev.assistant_message.text.strip()
-                    if ev.assistant_message.stop_reason == "aborted":
-                        status = "cancelled"
-                    elif ev.assistant_message.stop_reason == "error":
-                        status = "error"
-                        error_msg = ev.assistant_message.error_message
-                elif isinstance(ev, BudgetExceededEvent):
-                    status = "budget_exceeded"
-                    error_msg = f"{ev.reason}: {ev.detail}"
-            await stream.result()
-        except Exception as exc:
-            status = "error"
-            error_msg = str(exc)
-
-        if cancel_event is not None and cancel_event.is_set() and status == "completed":
-            status = "cancelled"
-
-        usage = child_agent.cumulative_usage()
-        self._ctx.usage_ledger.record(f"subagent:{spec.role}", usage)
-        duration_ms = int((time.monotonic() - start_monotonic) * 1000)
-        partial_fallback_used = False
-        if status != "completed":
-            # Non-completed runs (budget_exceeded/error/cancelled) always recover
-            # tool findings so pre-tool chatter never hides actual tool results.
-            recovered = self._extract_partial_findings(
-                child_session_mgr,
-                status=status,
-                error_msg=error_msg,
+        with sub_cm as sub_span:
+            child_agent = AgentSession(
+                model=child_model,
+                session=child_session_mgr,
+                tools=child_tools,
+                system_prompt=spec.system_prompt,
+                registry=self._ctx.registry,
+                api_key=self._ctx.api_key,
+                cache_retention=self._ctx.cache_retention,
+                thinking_level=self._ctx.thinking_level,
+                tool_execution_mode="parallel",
+                max_turns=max_turns,
+                budget_config=BudgetConfig(
+                    max_turns=max_turns,
+                    max_wall_time_sec=self.default_wall_time_sec,
+                    max_consecutive_identical_errors=3,
+                ),
+                retry_config=self._ctx.retry_config,
+                fallback_models=self._ctx.fallback_models,
+                policy_guard=self._ctx.policy_guard,
+                checkpoint_manager=None,  # Handled via _child_before_tool anchored to parent leaf
+                skill_registry=self._ctx.skill_registry,
+                masking_policy=MaskingPolicy(enabled=True),
+                inject_repo_map=False,
+                before_tool_call=_child_before_tool,
+                trace=trace,
             )
-            if last_assistant_text:
-                summary_body = f"{recovered}\nLast assistant note: {last_assistant_text[:400]}"
+
+            turns = 0
+            tool_calls = 0
+            status: SubagentStatus = "completed"
+            error_msg: str | None = None
+            last_assistant_text = ""
+
+            try:
+                stream = child_agent.prompt(self._build_child_prompt(task_spec), cancel_event=cancel_event)
+                async for ev in stream:
+                    if isinstance(ev, ToolExecutionStartEvent):
+                        tool_calls += 1
+                        await self._emit(
+                            {
+                                "type": "subagent_tool",
+                                "run_id": run_id,
+                                "role": spec.role,
+                                "tool_name": ev.tool_call.name,
+                                "status": "running",
+                            }
+                        )
+                    elif isinstance(ev, ToolExecutionEndEvent):
+                        await self._emit(
+                            {
+                                "type": "subagent_tool",
+                                "run_id": run_id,
+                                "role": spec.role,
+                                "tool_name": ev.tool_call.name,
+                                "status": "error" if ev.result.is_error else "ok",
+                            }
+                        )
+                    elif isinstance(ev, TurnEndEvent):
+                        turns += 1
+                        if ev.assistant_message.text.strip():
+                            last_assistant_text = ev.assistant_message.text.strip()
+                        if ev.assistant_message.stop_reason == "aborted":
+                            status = "cancelled"
+                        elif ev.assistant_message.stop_reason == "error":
+                            status = "error"
+                            error_msg = ev.assistant_message.error_message
+                    elif isinstance(ev, BudgetExceededEvent):
+                        status = "budget_exceeded"
+                        error_msg = f"{ev.reason}: {ev.detail}"
+                await stream.result()
+            except Exception as exc:
+                status = "error"
+                error_msg = str(exc)
+
+            if cancel_event is not None and cancel_event.is_set() and status == "completed":
+                status = "cancelled"
+
+            usage = child_agent.cumulative_usage()
+            self._ctx.usage_ledger.record(f"subagent:{spec.role}", usage)
+            duration_ms = int((time.monotonic() - start_monotonic) * 1000)
+            partial_fallback_used = False
+            if status != "completed":
+                # Non-completed runs (budget_exceeded/error/cancelled) always recover
+                # tool findings so pre-tool chatter never hides actual tool results.
+                recovered = self._extract_partial_findings(
+                    child_session_mgr,
+                    status=status,
+                    error_msg=error_msg,
+                )
+                if last_assistant_text:
+                    summary_body = f"{recovered}\nLast assistant note: {last_assistant_text[:400]}"
+                else:
+                    summary_body = recovered
+                partial_fallback_used = True
+            elif last_assistant_text:
+                summary_body = last_assistant_text
             else:
-                summary_body = recovered
-            partial_fallback_used = True
-        elif last_assistant_text:
-            summary_body = last_assistant_text
-        else:
-            summary_body = error_msg or "(subagent produced no text output)"
+                summary_body = error_msg or "(subagent produced no text output)"
+
+            if sub_span is not None:
+                sub_span.update_attributes(
+                    {
+                        "status": status,
+                        "turns": turns,
+                        "tool_calls": tool_calls,
+                        "total_tokens": usage.total_tokens,
+                        "cost_usd": round(usage.cost.total, 6),
+                        "partial_fallback_used": partial_fallback_used,
+                    }
+                )
+                if status == "error":
+                    sub_span.mark_error(error_msg or "Subagent failed")
+                elif status == "budget_exceeded":
+                    sub_span.mark_error(error_msg or "Subagent budget exceeded", status="budget_exceeded")
+                elif status == "cancelled":
+                    sub_span.status = "cancelled"
 
         return SubagentRunRecord(
             run_id=run_id,

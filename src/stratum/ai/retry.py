@@ -73,6 +73,22 @@ def compute_backoff_delay(attempt_index: int, config: RetryConfig) -> float:
 SleepFn = Callable[[float], Awaitable[None]]
 
 
+@dataclass(frozen=True, slots=True)
+class RetryAttemptEvent:
+    """Telemetry emitted whenever stream_with_retry retries a transient failure or switches fallback."""
+
+    attempt: int
+    model_key: str
+    error_message: str
+    retryable: bool
+    delay_sec: float = 0.0
+    switched_fallback: bool = False
+    next_model_key: str | None = None
+
+
+RetryObserver = Callable[[RetryAttemptEvent], None]
+
+
 def stream_with_retry(
     registry: ProviderRegistry,
     request: LLMRequest,
@@ -83,6 +99,7 @@ def stream_with_retry(
     cancel_event: asyncio.Event | None = None,
     client: httpx.AsyncClient | None = None,
     sleep_fn: SleepFn = asyncio.sleep,
+    on_retry: RetryObserver | None = None,
 ) -> AssistantEventStream:
     """
     Execute an LLM streaming request with bounded exponential backoff retries and optional
@@ -96,8 +113,9 @@ def stream_with_retry(
     async def _run() -> None:
         last_message: AssistantMessage | None = None
 
-        for model_spec in models_to_try:
+        for model_idx, model_spec in enumerate(models_to_try):
             current_req = replace(request, model=model_spec)
+            next_model = models_to_try[model_idx + 1] if model_idx + 1 < len(models_to_try) else None
             for attempt in range(cfg.max_retries + 1):
                 if cancel_event is not None and cancel_event.is_set():
                     out_stream.finish(
@@ -135,12 +153,34 @@ def stream_with_retry(
                 retryable = is_retryable_message(msg, cfg)
                 if retryable and attempt < cfg.max_retries:
                     delay = compute_backoff_delay(attempt, cfg)
+                    if on_retry is not None:
+                        on_retry(
+                            RetryAttemptEvent(
+                                attempt=attempt + 1,
+                                model_key=model_spec.key,
+                                error_message=msg.error_message or "",
+                                retryable=True,
+                                delay_sec=delay,
+                            )
+                        )
                     await sleep_fn(delay)
                     continue
                 # Non-retryable error (e.g., 400/401) stops immediately unless fallback is allowed on retryable exhaustion
                 if not retryable:
                     out_stream.finish(msg)
                     return
+                if next_model is not None and on_retry is not None:
+                    on_retry(
+                        RetryAttemptEvent(
+                            attempt=attempt + 1,
+                            model_key=model_spec.key,
+                            error_message=msg.error_message or "",
+                            retryable=True,
+                            delay_sec=0.0,
+                            switched_fallback=True,
+                            next_model_key=next_model.key,
+                        )
+                    )
                 break  # move to next fallback model if available
 
         assert last_message is not None

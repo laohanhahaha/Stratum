@@ -42,6 +42,8 @@ class TaskRunMetrics:
     subagent_tokens: int = 0
     subagent_cost_usd: float = 0.0
     model_patch: str = ""
+    trace_path: str | None = None
+    suspected_blame: str | None = None
 
 
 def render_markdown_report(

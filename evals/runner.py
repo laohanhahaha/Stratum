@@ -19,6 +19,7 @@ from stratum.agent import (
     HarnessHook,
     SubagentOrchestrator,
     SubagentRole,
+    TraceRecorder,
     default_scout_model_for,
 )
 from stratum.ai import (
@@ -312,6 +313,7 @@ async def run_single_eval(
     docker_workdir: str = "auto",
     docker_memory: str = "4g",
     docker_image_override: str | None = None,
+    trace_dir: Path | None = None,
 ) -> TaskRunMetrics:
     started = time.perf_counter()
     effective_img = docker_image_override or task.docker_image
@@ -388,6 +390,15 @@ async def run_single_eval(
             sandbox=task_sandbox,
             session=session_mgr if (cfg.masking_policy.enabled or cfg.include_semantic_tools) else None,
         )
+        trace_file: Path | None = None
+        if trace_dir is not None:
+            safe_id = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in task.id)[:96]
+            trace_file = trace_dir / f"{safe_id}__{cfg.name}.trace.jsonl"
+            trace_file.parent.mkdir(parents=True, exist_ok=True)
+            if trace_file.exists():
+                trace_file.unlink()
+        trace_recorder = TraceRecorder(path=trace_file)
+
         eval_hooks: list[HarnessHook] = []
         if cfg.enable_diagnostics:
             eval_hooks.append(DiffDiagnosticsHook(workspace))
@@ -407,6 +418,7 @@ async def run_single_eval(
             budget_config=BudgetConfig(max_turns=max_turns, max_consecutive_identical_errors=3),
             checkpoint_manager=CheckpointManager(workspace),
             hooks=eval_hooks,
+            trace=trace_recorder,
         )
 
         orchestrator: SubagentOrchestrator | None = None
@@ -500,6 +512,22 @@ async def run_single_eval(
             budget_reason=budget_reason,
             error_str=error_str,
         )
+        trace_recorder.record_event(
+            "session",
+            "harness",
+            "eval_outcome",
+            status="ok" if passed else ("budget_exceeded" if budget_reason else "error"),
+            error=error_str,
+            attributes={
+                "task_id": task.id,
+                "config_name": cfg.name,
+                "passed": passed,
+                "failure_category": failure_category,
+                "timed_out": timed_out,
+                "turns": len(assistant_msgs),
+            },
+        )
+        trace_summary = trace_recorder.summary()
 
         return TaskRunMetrics(
             task_id=task.id,
@@ -525,6 +553,8 @@ async def run_single_eval(
             subagent_tokens=sub_tokens,
             subagent_cost_usd=sub_cost,
             model_patch=model_patch,
+            trace_path=str(trace_file) if trace_file is not None else None,
+            suspected_blame=trace_summary.suspected_blame,
         )
 
 
@@ -583,6 +613,8 @@ def _load_resume_metrics(
                 subagent_tokens=int(item.get("subagent_tokens", 0)),
                 subagent_cost_usd=float(item.get("subagent_cost_usd", 0.0)),
                 model_patch=str(item.get("model_patch", "")),
+                trace_path=str(item["trace_path"]) if item.get("trace_path") is not None else None,
+                suspected_blame=str(item["suspected_blame"]) if item.get("suspected_blame") is not None else None,
             )
             loaded[(m.task_id, m.config_name)] = m
         except (KeyError, TypeError, ValueError):
@@ -660,6 +692,7 @@ async def run_ablation_suite(
                     docker_workdir=docker_workdir,
                     docker_memory=docker_memory,
                     docker_image_override=docker_image_override,
+                    trace_dir=(output_dir / "traces") if output_dir is not None else None,
                 )
             except Exception as exc:
                 metrics = TaskRunMetrics(

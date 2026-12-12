@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 from stratum.ai.registry import DEFAULT_REGISTRY, ProviderRegistry
 from stratum.ai.retry import RetryConfig
@@ -25,6 +25,9 @@ from stratum.ai.types import (
 )
 
 from .budget import BudgetConfig, BudgetStopReason
+
+if TYPE_CHECKING:
+    from .trace import TraceRecorder
 
 ToolExecutionMode = Literal["sequential", "parallel"]
 
@@ -139,6 +142,7 @@ class AgentLoopConfig:
     before_tool_call: BeforeToolCallHook | None = None
     after_tool_call: AfterToolCallHook | None = None
     on_message_complete: OnMessageCompleteHook | None = None
+    trace: TraceRecorder | None = None
 
 
 # --- Agent loop events ---

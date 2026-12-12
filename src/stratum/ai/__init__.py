@@ -8,7 +8,14 @@ from .providers import (
     ProviderAdapter,
 )
 from .registry import DEFAULT_REGISTRY, ProviderRegistry, stream_llm
-from .retry import RetryConfig, compute_backoff_delay, is_retryable_message, stream_with_retry
+from .retry import (
+    RetryAttemptEvent,
+    RetryConfig,
+    RetryObserver,
+    compute_backoff_delay,
+    is_retryable_message,
+    stream_with_retry,
+)
 from .stream import AssistantEventStream, EventStream
 from .types import (
     ApiType,
@@ -68,7 +75,9 @@ __all__ = [
     "OpenAIResponsesAdapter",
     "ProviderAdapter",
     "ProviderRegistry",
+    "RetryAttemptEvent",
     "RetryConfig",
+    "RetryObserver",
     "StopReason",
     "StreamStartEvent",
     "SystemBlock",

@@ -7,7 +7,7 @@ import platform
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from stratum.ai.registry import DEFAULT_REGISTRY, ProviderRegistry
 from stratum.ai.retry import RetryConfig
@@ -65,6 +65,7 @@ from .hooks import (
     UsageLedger,
 )
 from .loop import agent_loop
+from .trace import TraceRecorder
 from .types import (
     AfterToolCallHook,
     AfterToolCallResult,
@@ -118,6 +119,7 @@ class RuntimeContext:
     usage_ledger: UsageLedger
     get_leaf_id: Callable[[], str | None]
     capture_checkpoint: Callable[[str, str | None], None]
+    trace: TraceRecorder | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +171,7 @@ class AgentSession:
         after_tool_call: AfterToolCallHook | None = None,
         hooks: Sequence[HarnessHook] = (),
         usage_ledger: UsageLedger | None = None,
+        trace: TraceRecorder | None = None,
     ) -> None:
         self.model = model
         self.summary_model = summary_model
@@ -205,6 +208,7 @@ class AgentSession:
         self.before_tool_call = before_tool_call
         self.after_tool_call = after_tool_call
         self.usage_ledger = usage_ledger or UsageLedger()
+        self.trace = trace
 
         # Assemble ordered HookPipeline from built-in policies + caller hooks
         initial_hooks: list[HarnessHook] = [ContextGovernanceHook()]
@@ -220,7 +224,27 @@ class AgentSession:
         if checkpoint_manager is not None:
             initial_hooks.append(CheckpointHook(checkpoint_manager, lambda: self.session.leaf_id))
         initial_hooks.extend(hooks)
-        self.hooks = HookPipeline(initial_hooks)
+
+        def _on_hook_decision(
+            hook_name: str,
+            phase: str,
+            outcome: str,
+            duration_ms: float,
+            attrs: dict[str, Any],
+        ) -> None:
+            if self.trace is None:
+                return
+            self.trace.record_event(
+                "hook_decision",
+                "harness",
+                hook_name,
+                status="blocked" if outcome == "blocked" else "ok",
+                duration_ms=duration_ms,
+                error=str(attrs["reason"]) if outcome == "blocked" and attrs.get("reason") else None,
+                attributes={"phase": phase, "outcome": outcome, **attrs},
+            )
+
+        self.hooks = HookPipeline(initial_hooks, on_hook_decision=_on_hook_decision)
         self.hooks.run_setup(self)
 
     def add_hook(self, hook: HarnessHook) -> None:
@@ -267,6 +291,7 @@ class AgentSession:
             usage_ledger=self.usage_ledger,
             get_leaf_id=lambda: self.session.leaf_id,
             capture_checkpoint=_capture_checkpoint,
+            trace=self.trace,
         )
 
     @property
@@ -610,6 +635,7 @@ class AgentSession:
             before_tool_call=_before_tool,
             after_tool_call=_after_tool,
             on_message_complete=_persist,
+            trace=self.trace,
         )
         return agent_loop([user_msg], history, config, cancel_event=cancel_event)
 
