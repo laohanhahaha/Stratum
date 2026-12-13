@@ -6,10 +6,10 @@ import hashlib
 import json
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
-from stratum.ai.types import AssistantMessage, ToolCallContent, ToolResultMessage
+from stratum.ai.types import AssistantMessage, ToolCallContent, ToolResultMessage, Usage
 
 BudgetStopReason = Literal[
     "max_turns",
@@ -23,12 +23,17 @@ BudgetStopReason = Literal[
 
 @dataclass(frozen=True, slots=True)
 class BudgetConfig:
-    max_turns: int = 40
+    max_turns: int | None = None
     max_wall_time_sec: float | None = None
     max_total_tokens: int | None = None
     max_cost_usd: float | None = None
     max_tool_calls: int | None = None
     max_consecutive_identical_errors: int = 3
+
+    def with_default_turn_limit(self, limit: int | None) -> BudgetConfig:
+        if self.max_turns is not None or limit is None:
+            return self
+        return replace(self, max_turns=limit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,10 +46,11 @@ class BudgetCheckResult:
 class BudgetTracker:
     """Tracks turns, elapsed time, tokens, cost, tool calls, and repeated failing tool calls."""
 
-    def __init__(self, config: BudgetConfig, *, clock_fn=time.monotonic) -> None:
+    def __init__(self, config: BudgetConfig, *, clock_fn=time.monotonic, elapsed: float = 0.0) -> None:
         self.config = config
         self._clock = clock_fn
-        self._start_time = clock_fn()
+        self._start_time = clock_fn() - elapsed
+        self.stop_reason: BudgetStopReason | None = None
         self.turns = 0
         self.total_tokens = 0
         self.total_cost_usd = 0.0
@@ -60,14 +66,17 @@ class BudgetTracker:
         raw = json.dumps({"name": tc.name, "args": tc.arguments}, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
+    def record_usage(self, usage: Usage) -> None:
+        self.total_tokens += usage.total_tokens
+        self.total_cost_usd += usage.cost.total
+
     def record_turn(
         self,
         assistant_msg: AssistantMessage,
         tool_results: Sequence[ToolResultMessage],
     ) -> None:
         self.turns += 1
-        self.total_tokens += assistant_msg.usage.total_tokens
-        self.total_cost_usd += assistant_msg.usage.cost.total
+        self.record_usage(assistant_msg.usage)
         self.tool_calls += len(tool_results)
 
         if not tool_results:
@@ -95,7 +104,7 @@ class BudgetTracker:
 
     def check(self) -> BudgetCheckResult:
         cfg = self.config
-        if self.turns >= cfg.max_turns:
+        if cfg.max_turns is not None and self.turns >= cfg.max_turns:
             return BudgetCheckResult(True, "max_turns", f"Reached max_turns={cfg.max_turns}")
         if cfg.max_wall_time_sec is not None and self.elapsed_sec >= cfg.max_wall_time_sec:
             return BudgetCheckResult(

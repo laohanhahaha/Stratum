@@ -4,14 +4,28 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import signal
 import sys
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 from prompt_toolkit import PromptSession
 from rich.console import Console
 
+from stratum.agent.assembly import CodingAgentConfig, build_coding_agent
+from stratum.agent.context_policy import (
+    ContextPolicy,
+    async_compaction,
+    compaction_only,
+    session_async_compaction,
+)
+from stratum.agent.hooks import HookExecutionError
+from stratum.agent.multi_agent import RoleRegistry
 from stratum.agent.runtime import AgentSession
 from stratum.agent.types import (
+    AgentEvent,
     AssistantStreamForwardEvent,
     BudgetExceededEvent,
     ToolExecutionEndEvent,
@@ -28,15 +42,26 @@ from stratum.ai.types import (
 from stratum.codeintel.repo_map import build_repo_map
 from stratum.context.compaction import CompactionSettings
 from stratum.mcp import MCPManager, MCPServerConfig
+from stratum.plugins.base import CapabilityPlugin
+from stratum.plugins.capabilities import CapabilityDiscoveryPlugin
+from stratum.plugins.workflow import WorkflowPlugin, run_workflow
 from stratum.policy import ApprovalRequest, SandboxConfig, WorkspacePolicyGuard, create_sandbox
+from stratum.profiles.coding_roles import CODING_ROLE_SPECS
 from stratum.recovery import CheckpointManager
 from stratum.session.store import SessionManager
 from stratum.skills import SkillRegistry
-from stratum.tools import PlanTracker, attach_multi_agent, create_default_tools
+from stratum.tools import PlanTracker
+from stratum.workflow import DEFAULT_MAX_NODES, WorkflowState
+
+_COMPACTION_POLICIES: dict[str, ContextPolicy] = {
+    "sync": compaction_only,
+    "request": async_compaction,
+    "session": session_async_compaction,
+}
 
 
 def _print_usage(console: Console, agent: AgentSession) -> None:
-    u = agent.cumulative_usage()
+    u = agent.cumulative_usage(include_subagents=True)
     hit_rate = (u.cache_read_tokens / u.prompt_tokens * 100.0) if u.prompt_tokens > 0 else 0.0
     console.print(
         f"[cyan]Usage[/cyan] input={u.input_tokens} cache_read={u.cache_read_tokens} "
@@ -55,7 +80,7 @@ def _print_cache_stats(console: Console, agent: AgentSession) -> None:
     console.print(
         f"  misses={report.miss_count} missed_tokens={report.missed_tokens} "
         f"missed_cost=${report.missed_cost_usd:.5f} "
-        f"compaction_resets={report.compaction_resets} epoch_resets={report.epoch_resets}"
+        f"compaction_resets={report.compaction_resets}"
     )
     if report.by_reason:
         reasons = ", ".join(f"{k}={v}" for k, v in sorted(report.by_reason.items()))
@@ -72,10 +97,13 @@ def _print_context_snapshot(console: Console, agent: AgentSession) -> None:
     )
     console.print(
         f"  files={snap.tracked_files} modified={len(snap.modified_files)} "
-        f"stale_reads={snap.stale_read_count} epochs={snap.epoch_collapses} "
+        f"stale_reads={snap.stale_read_count} "
         f"compactions={snap.compactions} skills={snap.skills_discovered} "
         f"repo_map={'on' if snap.repo_map_injected else 'off'}"
     )
+    if "deferred_tools" in snap.metrics:
+        loaded = snap.metrics["loaded_tools"]
+        console.print(f"  deferred tools in history={len(loaded)}/{snap.metrics['deferred_tools']} {', '.join(loaded)}", markup=False)
 
 
 def _print_tree(console: Console, session: SessionManager) -> None:
@@ -84,35 +112,194 @@ def _print_tree(console: Console, session: SessionManager) -> None:
         console.print("[dim](empty session)[/dim]")
         return
 
-    def _walk(node_list: list, prefix: str = "") -> None:
-        for i, node in enumerate(node_list):
-            is_last = i == len(node_list) - 1
-            branch = "└─ " if is_last else "├─ "
-            marker = " [green]*[/green]" if node.entry.id == session.leaf_id else ""
-            console.print(f"{prefix}{branch}[bold]{node.entry.id}[/bold] ({node.entry.type}){marker}")
-            child_prefix = prefix + ("   " if is_last else "│  ")
-            _walk(node.children, child_prefix)
+    pending = [(node, "", node is nodes[-1]) for node in reversed(nodes)]
+    while pending:
+        node, prefix, is_last = pending.pop()
+        branch = "└─ " if is_last else "├─ "
+        marker = " [green]*[/green]" if node.entry.id == session.leaf_id else ""
+        console.print(f"{prefix}{branch}[bold]{node.entry.id}[/bold] ({node.entry.type}){marker}")
+        if not is_last or len(node.children) > 1:
+            prefix += "   " if is_last else "│  "
+        pending.extend((child, prefix, child is node.children[-1]) for child in reversed(node.children))
 
-    _walk(nodes)
+
+@asynccontextmanager
+async def _compaction_status(console: Console, agent: AgentSession) -> AsyncIterator[None]:
+    async def watch() -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            while not agent.waiting_for_compaction:
+                await asyncio.sleep(0.1)
+            started = loop.time()
+            while agent.waiting_for_compaction and loop.time() - started < 1.0:
+                await asyncio.sleep(0.1)
+            if agent.waiting_for_compaction:
+                with console.status("正在整理上下文…"):
+                    while agent.waiting_for_compaction:
+                        await asyncio.sleep(0.1)
+
+    monitor = asyncio.create_task(watch())
+    try:
+        yield
+    finally:
+        monitor.cancel()
+        with suppress(asyncio.CancelledError):
+            await monitor
+
+
+async def _prompt_events(console: Console, agent: AgentSession, text: str) -> AsyncIterator[AgentEvent]:
+    async with _compaction_status(console, agent):
+        previous = signal.getsignal(signal.SIGINT)
+        cancel = asyncio.Event()
+        closing: asyncio.Task[None] | None = None
+        try:
+            if text == "/resume" or text.startswith("/resume "):
+                instruction = text[7:].strip()
+                limit = None
+                if instruction.startswith("--limit "):
+                    value, _, instruction = instruction[8:].partition(" ")
+                    limit = float(value)
+                stream = agent.resume(instruction, cancel_event=cancel, new_limit=limit)
+            elif agent.session.run is not None and agent.session.run.resumable is True:
+                stream = agent.resume(text, cancel_event=cancel)
+            else:
+                stream = agent.prompt(text, cancel_event=cancel)
+            loop = asyncio.get_running_loop()
+
+            def pause() -> None:
+                nonlocal closing
+                if not cancel.is_set():
+                    cancel.set()
+                    closing = loop.create_task(stream.aclose(grace=0.25))
+
+            signal.signal(signal.SIGINT, lambda *_: loop.call_soon_threadsafe(pause))
+            async for event in stream:
+                yield event
+            await stream.result()
+        except asyncio.CancelledError:
+            if not cancel.is_set():
+                raise
+        except (HookExecutionError, ValueError) as exc:
+            console.print(str(exc), markup=False, style="red")
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGINT, previous)
+            if closing:
+                await closing
+
+
+def _open_session(args: argparse.Namespace, cwd: Path) -> SessionManager:
+    directory = cwd / ".stratum" / "sessions"
+    if args.session:
+        path = Path(args.session).resolve()
+    elif args.resume:
+        candidates = [path for path in directory.glob("*.jsonl")
+                      if not path.is_symlink() and (path.stem.startswith("cli-") or path.stem == "latest")]
+        if not candidates:
+            raise ValueError("No previous CLI session in this workspace.")
+        path = max(candidates, key=lambda item: item.stat().st_mtime_ns)
+    else:
+        path = directory / f"cli-{uuid.uuid4().hex[:12]}.jsonl"
+    if not path.exists():
+        if args.resume:
+            raise ValueError(f"Session not found: {path}")
+        return SessionManager.create(str(cwd), path)
+    session = SessionManager.open(path)
+    if Path(session.header.cwd).resolve() != cwd:
+        raise ValueError("Reopen this session from its original workspace.")
+    return session
+
+
+def _show_recovery(console: Console, agent: AgentSession) -> None:
+    info = agent.recovery_info()
+    if not isinstance(info, dict):
+        return
+    console.print(
+        f"{info['status']} ({info['reason']}) · {info['goal'][:160]}\n"
+        f"{info['turns']} turns · {info['tokens']} tokens · ${info['cost_usd']:.5f}\n"
+        f"Check before retrying: {info['pending_tools']} · files: {info['files']}\n"
+        "/resume [additional instructions]  /abandon (keep files and history)",
+        markup=False, style="yellow",
+    )
+    if info["status"] == "budget_exhausted":
+        console.print(f"Use /resume --limit NEW_TOTAL for {info['reason']}. Current limits: {info['limits']}", markup=False)
+    for key, child in info["children"].items():
+        console.print(f"{key} · {child['role']} · {child['status']} · {child['task'][:120]}", markup=False)
+
+
+async def _workflow_command(console: Console, agent: AgentSession, command: str) -> None:
+    if agent.hooks.get("workflow") is None:
+        console.print("Start with --workflow to enable workflow proposals and execution.")
+        return
+    parts = command.split()
+    if len(parts) == 1:
+        state = WorkflowState.current(agent.session)
+        if not state:
+            console.print("No workflow proposal on this branch. Ask the agent to call propose_workflow.")
+            return
+        console.print(state.definition.model_dump_json(indent=2), markup=False)
+        console.print(f"/workflow run {state.proposal_id}", markup=False)
+    elif len(parts) == 3 and parts[1] == "run":
+        previous = signal.getsignal(signal.SIGINT)
+        cancel = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        try:
+            signal.signal(signal.SIGINT, lambda *_: loop.call_soon_threadsafe(cancel.set))
+            state = await run_workflow(agent, parts[2], cancel_event=cancel)
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGINT, previous)
+    else:
+        console.print("Usage: /workflow or /workflow run <proposal-id>", markup=False)
+        return
+    console.print(
+        f"Workflow {state.proposal_id} · {state.status} · {len(state.outputs)}/{len(state.definition.nodes)} completed",
+        markup=False,
+    )
+    for name, output in state.outputs.items():
+        console.print(f"{name}\n{output}", markup=False)
+    if state.error:
+        console.print(f"{state.last_node} · {state.error}", markup=False, style="red")
 
 
 async def _run_interactive(args: argparse.Namespace) -> int:
+    async with AsyncExitStack() as resources:
+        try:
+            return await _interactive_session(args, resources)
+        except (ValueError, OSError) as exc:
+            Console().print(str(exc), markup=False, style="red")
+            return 1
+
+
+async def _interactive_session(args: argparse.Namespace, resources: AsyncExitStack) -> int:
     console = Console()
     cwd = Path(args.cwd).resolve()
-    model = resolve_model(args.model, api=args.api, base_url=args.base_url)
-
-    if args.session:
-        session_path = Path(args.session).resolve()
-        session = SessionManager.open(session_path) if session_path.exists() else SessionManager.create(str(cwd), session_path)
-    else:
-        sessions_dir = cwd / ".stratum" / "sessions"
-        session_path = sessions_dir / "latest.jsonl"
-        session = SessionManager.create(str(cwd), session_path)
+    session = _open_session(args, cwd)
+    saved = session.settings
+    if saved.get("custom_endpoint") and not args.base_url and not args.model:
+        raise ValueError("Specify --base-url again or choose a model explicitly with --model.")
+    model = resolve_model(args.model or saved.get("model", "openai/gpt-4.1"), api=args.api or saved.get("api"), base_url=args.base_url)
+    args.compaction_policy = args.compaction_policy or saved.get("compaction_policy", "sync")
+    args.thinking = args.thinking or saved.get("thinking_level", "off")
+    args.repo_map = args.repo_map or saved.get("inject_repo_map", False)
+    args.plan = args.plan or saved.get("plan_mode", False)
+    args.workflow = args.workflow or saved.get("workflow", False)
+    if args.workflow_max_nodes is None:
+        args.workflow_max_nodes = saved.get("workflow_max_nodes", DEFAULT_MAX_NODES)
+    if args.workflow_concurrency is None:
+        args.workflow_concurrency = saved.get("workflow_concurrency", 3)
+    loading = args.mcp_loading or saved.get("mcp_loading", "static")
+    pinned = set(args.mcp_pin if args.mcp_pin is not None else saved.get("mcp_pin", []))
+    if args.mcp_pin and loading != "deferred":
+        raise ValueError("Use --mcp-loading deferred with --mcp-pin.")
+    args.sandbox = args.sandbox or saved.get("sandbox_mode", "local")
+    if args.max_context_tokens is None:
+        args.max_context_tokens = saved.get("max_context_tokens")
 
     prompt_session: PromptSession[str] = PromptSession()
 
     async def _confirm_tool(req: ApprovalRequest) -> bool:
-        console.print(f"[yellow]Approval required:[/yellow] {req.reason}")
+        console.print(f"Approval required for {req.tool_name} {req.arguments!r}\n{req.reason}", markup=False, style="yellow")
         answer = (await prompt_session.prompt_async("Allow this command? [y/N] ")).strip().lower()
         return answer in ("y", "yes")
 
@@ -121,6 +308,7 @@ async def _run_interactive(args: argparse.Namespace) -> int:
     plan_tracker = PlanTracker()
     policy_guard = WorkspacePolicyGuard(cwd, approval_callback=_confirm_tool, plan_mode=args.plan)
     mcp_manager = MCPManager(cwd)
+    resources.push_async_callback(mcp_manager.close_all)
     mcp_failures = await mcp_manager.connect_from_configs()
     for sname, err in mcp_failures.items():
         console.print(f"[yellow]MCP '{sname}' failed to connect:[/yellow] {err}")
@@ -149,29 +337,6 @@ async def _run_interactive(args: argparse.Namespace) -> int:
         ),
     )
 
-    tools = create_default_tools(
-        cwd,
-        skill_registry=skill_registry,
-        sandbox=sandbox,
-        plan_tracker=plan_tracker,
-        session=session,
-    )
-    tools.extend(mcp_manager.get_agent_tools())
-
-    agent = AgentSession(
-        model=model,
-        session=session,
-        tools=tools,
-        thinking_level=args.thinking,
-        inject_repo_map=args.repo_map,
-        compaction_settings=CompactionSettings(max_context_tokens=args.max_context_tokens),
-        retry_config=RetryConfig(max_retries=2),
-        policy_guard=policy_guard,
-        checkpoint_manager=checkpoint_mgr,
-        skill_registry=skill_registry,
-        plan_tracker=plan_tracker,
-    )
-
     def _cli_subagent_sink(ev: dict[str, object]) -> None:
         etype = ev.get("type")
         if etype == "subagent_start":
@@ -182,16 +347,72 @@ async def _run_interactive(args: argparse.Namespace) -> int:
                 f"turns={ev.get('turns')} tokens={ev.get('total_tokens')} time={ev.get('duration_ms')}ms"
             )
 
-    orchestrator = attach_multi_agent(agent, event_sink=_cli_subagent_sink)
+    plugins: list[CapabilityPlugin] = []
+    mcp_tools = mcp_manager.get_agent_tools()
+    if loading == "deferred":
+        missing = pinned.difference(tool.name for tool in mcp_tools)
+        if missing:
+            console.print(f"Unavailable pinned tools: {', '.join(sorted(missing))}", style="yellow", markup=False)
+        plugins.append(CapabilityDiscoveryPlugin([tool for tool in mcp_tools if tool.name not in pinned]))
+        mcp_tools = [tool for tool in mcp_tools if tool.name in pinned]
+    else:
+        pinned.clear()
+    if args.workflow:
+        roles = RoleRegistry.from_specs([CODING_ROLE_SPECS["explorer"]])
+        plugins.append(WorkflowPlugin(
+            roles=roles, event_sink=_cli_subagent_sink, max_nodes=args.workflow_max_nodes,
+            max_concurrency=args.workflow_concurrency,
+        ))
+    assembled = build_coding_agent(
+        CodingAgentConfig(
+            cwd=cwd,
+            model=model,
+            session=session,
+            thinking_level=args.thinking,
+            inject_repo_map=args.repo_map,
+            context_policy=_COMPACTION_POLICIES[args.compaction_policy],
+            compaction_settings=CompactionSettings(
+                max_context_tokens=args.max_context_tokens, target_ratio=0.35, guard_window=True,
+            ),
+            retry_config=RetryConfig(max_retries=2),
+            policy_guard=policy_guard,
+            checkpoint_manager=checkpoint_mgr,
+            sandbox=sandbox,
+            skill_registry=skill_registry,
+            plan_tracker=plan_tracker,
+            mcp_tools=mcp_tools,
+            enable_diagnostics=True,
+            enable_multi_agent=True,
+            inject_multi_agent_guidance=not args.workflow,
+            extra_plugins=plugins,
+            subagent_event_sink=_cli_subagent_sink,
+        )
+    )
+    agent = assembled.session
+    resources.push_async_callback(agent.aclose)
+    session.save_settings(
+        model=model.key, api=args.api or saved.get("api"), custom_endpoint=bool(args.base_url), mcp_loading=loading,
+        mcp_pin=sorted(pinned),
+        plan_mode=args.plan, workflow=args.workflow, sandbox_mode=sandbox.name, inject_repo_map=args.repo_map,
+        workflow_max_nodes=args.workflow_max_nodes, workflow_concurrency=args.workflow_concurrency,
+        thinking_level=args.thinking, compaction_policy=args.compaction_policy, max_context_tokens=args.max_context_tokens,
+    )
+    orchestrator = assembled.orchestrator
+    assert orchestrator is not None
 
     console.print(
         f"[bold]stratum[/bold] model=[cyan]{model.key}[/cyan] ({model.api}) "
+        f"compaction=[cyan]{args.compaction_policy}[/cyan] mcp=[cyan]{loading}[/cyan] "
         f"sandbox=[cyan]{sandbox.name}[/cyan]{' (OS-isolated)' if sandbox.isolated else ' (env-sanitized)'} cwd={cwd}"
     )
     console.print(
         "[dim]Commands: /plan, /build, /usage, /stats, /context, /agents, /mcp, /repomap, /skills, /skill <name>, /index <path>, /docs, "
-        "/rollback <id>, /compact [focus], /tree [id] [--no-summary], /model <provider/id>, /models, /exit[/dim]"
+        "/resume [instructions], /abandon, /rollback <id>, /compact [focus], /tree [id] [--no-summary], /model <provider/id>, /models, /exit[/dim]"
     )
+    console.print(f"Session: {session.path} · Ctrl+C pauses an active task", markup=False, style="dim")
+    if args.workflow:
+        console.print("/workflow to inspect the draft · /workflow run <proposal-id> to run or retry", markup=False)
+    _show_recovery(console, agent)
 
     while True:
         try:
@@ -204,6 +425,19 @@ async def _run_interactive(args: argparse.Namespace) -> int:
             continue
         if user_input in ("/exit", "/quit"):
             break
+        if user_input == "/abandon":
+            try:
+                agent.abandon()
+                console.print("Task abandoned. Files and history retained.")
+            except ValueError as exc:
+                console.print(str(exc), markup=False, style="red")
+            continue
+        if user_input == "/workflow" or user_input.startswith("/workflow "):
+            try:
+                await _workflow_command(console, agent, user_input)
+            except (ValueError, RuntimeError, OSError) as exc:
+                console.print(str(exc), markup=False, style="red")
+            continue
         if user_input == "/plan":
             agent.set_plan_mode(True)
             console.print("[yellow]Mode: PLAN (read-only gate active; write/edit/bash blocked)[/yellow]")
@@ -219,7 +453,7 @@ async def _run_interactive(args: argparse.Namespace) -> int:
                 console.print("[dim](no MCP servers connected; configure .stratum/mcp.json)[/dim]")
             else:
                 for srv in servers:
-                    tnames = ", ".join(t["name"] for t in srv["tools"])
+                    tnames = ", ".join(t["namespaced_name"] for t in srv["tools"])
                     console.print(f"  [bold]{srv['name']}[/bold] ({srv['transport']}): {tnames or '(no tools)'}")
             continue
         if user_input == "/usage":
@@ -309,7 +543,8 @@ async def _run_interactive(args: argparse.Namespace) -> int:
         if user_input == "/compact" or user_input.startswith("/compact "):
             focus = user_input[len("/compact") :].strip() or None
             try:
-                comp = await agent.compact(custom_instructions=focus)
+                async with _compaction_status(console, agent):
+                    comp = await agent.compact(custom_instructions=focus)
             except Exception as exc:
                 console.print(f"[red]Compaction failed:[/red] {exc}")
                 continue
@@ -349,9 +584,8 @@ async def _run_interactive(args: argparse.Namespace) -> int:
             console.print(f"Switched model to [cyan]{new_model.key}[/cyan] ({new_model.api})")
             continue
 
-        stream = agent.prompt(user_input)
         wrote_text = False
-        async for ev in stream:
+        async for ev in _prompt_events(console, agent, user_input):
             if isinstance(ev, AssistantStreamForwardEvent):
                 inner = ev.event
                 if isinstance(inner, ThinkingDeltaEvent):
@@ -381,16 +615,22 @@ async def _run_interactive(args: argparse.Namespace) -> int:
                     wrote_text = False
                 console.print(f"[red]Stopped ({ev.reason}):[/red] {ev.detail}")
 
-        await stream.result()
         _print_usage(console, agent)
+        _show_recovery(console, agent)
 
-    await mcp_manager.close_all()
     return 0
 
 
+def _positive_limit(value: str) -> int:
+    limit = int(value)
+    if limit < 1:
+        raise argparse.ArgumentTypeError("Expected a positive integer")
+    return limit
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="stratum", description="Python Coding Agent CLI")
-    parser.add_argument("--model", default="openai/gpt-4.1", help="Model spec as provider/model_id")
+    parser = argparse.ArgumentParser(prog="stratum", description="Stratum agent harness CLI with the coding profile")
+    parser.add_argument("--model", help="Model spec as provider/model_id (default: openai/gpt-4.1)")
     parser.add_argument(
         "--api",
         default=None,
@@ -398,13 +638,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override protocol API adapter",
     )
     parser.add_argument("--base-url", default=None, help="Override API base URL")
+    parser.add_argument("--mcp-loading", choices=["static", "deferred"],
+                        help="Expose MCP schemas up front (default) or load them through history on demand")
+    parser.add_argument("--mcp-pin", action="append", metavar="TOOL",
+                        help="Keep this MCP tool in the static prefix in deferred mode (repeatable)")
     parser.add_argument("--cwd", default=".", help="Workspace directory")
     parser.add_argument("--session", default=None, help="Session JSONL file path (open or create)")
-    parser.add_argument("--thinking", default="off", choices=["off", "low", "medium", "high"])
+    parser.add_argument("--resume", action="store_true", help="Reopen the last CLI session or --session file, without running it")
+    parser.add_argument("--thinking", choices=["off", "low", "medium", "high"])
     parser.add_argument(
         "--repo-map",
         action="store_true",
         help="Inject frozen opening Tree-sitter RepoMap into Zone B (programmatically refreshed into post-compaction context)",
+    )
+    parser.add_argument(
+        "--compaction-policy",
+        choices=tuple(_COMPACTION_POLICIES),
+        help="Compact synchronously (sync), prefetch during a request (request), or keep drafts across prompts (session)",
     )
     parser.add_argument(
         "--max-context-tokens",
@@ -412,6 +662,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override effective context budget (tokens) for tiered compaction (<=384k: 80%%, <=512k: 75%%, >512k: 65%%)",
     )
+    parser.add_argument(
+        "--workflow",
+        action="store_true",
+        help="Enable draft workflows with read-only ReAct nodes and explicit /workflow run approval",
+    )
+    parser.add_argument("--workflow-max-nodes", type=_positive_limit, help="Maximum nodes per draft (default 64)")
+    parser.add_argument("--workflow-concurrency", type=_positive_limit, help="Parallel ready nodes (default 3, 1 for serial)")
     parser.add_argument(
         "--plan",
         action="store_true",
@@ -431,7 +688,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--embed-dim", type=int, default=None, help="Optional Matryoshka embedding output dimension")
     parser.add_argument(
         "--sandbox",
-        default="local",
         choices=["local", "docker", "auto"],
         help="Shell execution sandbox: local (env-sanitized), docker (OS container, fail-closed), or auto",
     )

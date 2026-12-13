@@ -1,6 +1,6 @@
 """Standalone Single-Writer Hybrid RAG MCP Server (JSON-RPC 2.0 over stdio).
 
-Owns `<cwd>/.stratum/knowledge.sqlite` exclusively so both stratum (CLI & Web) and external
+Owns `<cwd>/.stratum/knowledge.sqlite` exclusively so both the Stratum CLI and external
 MCP clients (Cursor, Claude Desktop, etc.) can index, search, and read technical manuals
 without SQLite cross-process lock contention.
 """

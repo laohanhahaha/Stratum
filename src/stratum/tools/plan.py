@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
+from stratum.agent.hooks import BaseHarnessHook
 from stratum.agent.types import AgentToolResult
+from stratum.ai.types import ToolResultMessage
+from stratum.session import MessageEntry, SessionManager
+
+if TYPE_CHECKING:
+    from stratum.agent.runtime import AgentSession
 
 PlanStepStatus = Literal["pending", "in_progress", "done", "blocked"]
 _VALID_STATUSES: frozenset[str] = frozenset({"pending", "in_progress", "done", "blocked"})
@@ -31,9 +37,25 @@ class PlanTracker:
     approved: bool = False
 
     def update(self, steps: list[PlanStep], *, goal: str | None = None) -> None:
-        if goal is not None:
-            self.goal = goal.strip()
+        next_goal = self.goal if goal is None else goal.strip()
+        if next_goal != self.goal or self.steps != steps:
+            self.approved = False
+        self.goal = next_goal
         self.steps = list(steps)
+
+    def create_hook(self) -> PlanStateHook:
+        return PlanStateHook(self)
+
+    def restore(self, session: SessionManager) -> None:
+        self.goal, self.steps, self.approved = "", [], False
+        for entry in reversed(session.get_branch()):
+            if not isinstance(entry, MessageEntry) or not isinstance(entry.message, ToolResultMessage):
+                continue
+            result = entry.message
+            if result.tool_name == "update_plan" and not result.is_error and "plan" in result.details:
+                plan = result.details["plan"]
+                self.update([PlanStep(**step) for step in plan["steps"]], goal=plan["goal"])
+                return
 
     @property
     def done_count(self) -> int:
@@ -65,12 +87,31 @@ class PlanTracker:
         return "\n".join(lines)
 
 
+class PlanStateHook(BaseHarnessHook):
+    name = "plan_restore"
+    priority = 90
+
+    def __init__(self, tracker: PlanTracker) -> None:
+        self.tracker = tracker
+
+    def on_setup(self, session: AgentSession) -> None:
+        if session.session.entries:
+            self.on_state_restored(session)
+
+    def on_state_restored(self, session: AgentSession) -> None:
+        self.tracker.restore(session.session)
+
+    def on_policy_changed(self, session: AgentSession) -> None:
+        self.tracker.approved = bool(self.tracker.steps) and not session.plan_mode
+
+
 class UpdatePlanTool:
     name = "update_plan"
+    side_effect = "mutating"
     description = (
         "Publish or update the structured step-by-step execution plan for the current task. "
-        "In Plan Mode (read-only), inspect the codebase first, call update_plan with concrete steps, "
-        "and pause for user approval before editing files."
+        "In Plan Mode, inspect available information, call update_plan with concrete steps, "
+        "and wait for user approval before making changes."
     )
     parameters: ClassVar[dict[str, Any]] = {
         "type": "object",
@@ -107,24 +148,27 @@ class UpdatePlanTool:
         cancel_event: asyncio.Event | None = None,
     ) -> AgentToolResult:
         raw_steps = args.get("steps")
-        if not isinstance(raw_steps, list) or not raw_steps:
-            return AgentToolResult.text("update_plan requires a non-empty 'steps' array.", is_error=True)
+        if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 12:
+            return AgentToolResult.text("update_plan requires 1 to 12 steps.", is_error=True)
+        if not isinstance(args.get("goal", ""), str):
+            return AgentToolResult.text("Plan goal must be a string.", is_error=True)
 
         parsed: list[PlanStep] = []
         for item in raw_steps:
             if not isinstance(item, dict):
                 return AgentToolResult.text("Every plan step must be an object with 'title' and 'status'.", is_error=True)
-            title = str(item.get("title", "")).strip()
-            status_raw = str(item.get("status", "pending")).strip()
+            if not all(isinstance(item.get(key, ""), str) for key in ("title", "status", "note")):
+                return AgentToolResult.text("Plan step fields must be strings.", is_error=True)
+            title = item.get("title", "").strip()
+            status_raw = item.get("status", "")
             if not title:
                 return AgentToolResult.text("Plan step 'title' must be non-empty.", is_error=True)
             if status_raw not in _VALID_STATUSES:
                 return AgentToolResult.text(f"Invalid step status '{status_raw}'.", is_error=True)
-            note = str(item.get("note", "")).strip()
+            note = item.get("note", "").strip()
             parsed.append(PlanStep(title=title, status=cast(PlanStepStatus, status_raw), note=note))
 
-        goal = str(args["goal"]) if isinstance(args.get("goal"), str) else None
-        self.tracker.update(parsed, goal=goal)
+        self.tracker.update(parsed, goal=args.get("goal"))
         return AgentToolResult.text(
             f"Plan updated ({self.tracker.done_count}/{len(parsed)} done):\n{self.tracker.render_markdown()}",
             details={"op": "update_plan", "plan": self.tracker.to_dict()},

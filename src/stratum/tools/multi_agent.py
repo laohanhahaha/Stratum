@@ -1,13 +1,14 @@
-"""Delegation tools exposing SubagentOrchestrator to the Coordinator agent."""
+"""Dynamic RoleRegistry-driven delegation tools and MultiAgentHook exposing SubagentOrchestrator."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from typing import Any, ClassVar, cast
+from typing import Any, cast
 
 from stratum.agent.hooks import BaseHarnessHook
 from stratum.agent.multi_agent import (
+    ChildHooksFactory,
     RoleRegistry,
     SubagentEventSink,
     SubagentOrchestrator,
@@ -19,16 +20,23 @@ from stratum.agent.runtime import AgentSession
 from stratum.agent.types import AgentToolResult
 from stratum.ai.types import ModelSpec
 
-MULTI_AGENT_COORDINATOR_GUIDANCE = (
-    "Multi-Agent Delegation Policy (REQUIRED):\n"
-    "1. On turn 1, ALWAYS start by calling `delegate_parallel` with 2 read-only `explorer` subagents "
-    "(e.g. one to locate the relevant implementation files/callers, one to inspect related tests/fixtures). "
-    "Do NOT manually run grep/glob/read before delegating initial reconnaissance—isolating broad file "
-    "exploration in subagents keeps your main prompt cache compact and clean.\n"
-    "2. After receiving the explorers' structured findings, read only the exact target files you need to edit, "
-    "implement the minimal fix, and run tests to verify.\n"
-    "3. For complex multi-file changes, optionally call `delegate_task(role='reviewer')` to audit your diff."
-)
+
+def __getattr__(name: str) -> Any:
+    if name == "MULTI_AGENT_COORDINATOR_GUIDANCE":
+        from stratum.profiles.coding_roles import CODING_MULTI_AGENT_GUIDANCE
+
+        return CODING_MULTI_AGENT_GUIDANCE
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def build_generic_delegation_guidance(registry: RoleRegistry) -> str:
+    """Generate domain-agnostic Coordinator guidance from the active RoleRegistry."""
+    return (
+        "Multi-Agent Delegation Policy:\n"
+        "Delegate exploratory or specialized subtasks via `delegate_task` or `delegate_parallel` so "
+        "isolated subagents keep your primary context concise.\n"
+        f"{registry.render_directory()}"
+    )
 
 
 def _format_record(rec: SubagentRunRecord) -> str:
@@ -60,43 +68,56 @@ def _parse_task_spec(raw: dict[str, Any], registry: RoleRegistry) -> SubagentTas
         task=task_raw,
         focus_files=focus_files,
         max_turns=max_turns,
+        resume_id=str(raw["resume_id"]) if raw.get("resume_id") else None,
     )
+
+
+def _role_schema(registry: RoleRegistry) -> dict[str, Any]:
+    schema: dict[str, Any] = {
+        "type": "string",
+        "description": "Subagent role with least-privilege tool allowlist.",
+    }
+    roles = registry.tool_enum()
+    if roles:
+        schema["enum"] = roles
+    return schema
 
 
 class DelegateTaskTool:
     name = "delegate_task"
-    description = (
-        "Delegate a self-contained subtask to an isolated subagent so exploratory noise does not pollute "
-        "your main prompt cache. Roles: 'explorer' (read-only code/doc scout), 'reviewer' (read-only + bash "
-        "verification), 'coder' (scoped edits under shared PolicyGuard and CheckpointManager)."
-    )
-    parameters: ClassVar[dict[str, Any]] = {
-        "type": "object",
-        "properties": {
-            "role": {
-                "type": "string",
-                "enum": ["explorer", "reviewer", "coder"],
-                "description": "Subagent role with least-privilege tool allowlist.",
-            },
-            "task": {
-                "type": "string",
-                "description": "Clear, self-contained instructions and expected deliverable for the subagent.",
-            },
-            "focus_files": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Optional list of workspace-relative file paths to focus on.",
-            },
-            "max_turns": {
-                "type": "integer",
-                "description": "Optional turn budget cap (1-20).",
-            },
-        },
-        "required": ["role", "task"],
-    }
+    side_effect = "mutating"
 
     def __init__(self, orchestrator: SubagentOrchestrator) -> None:
         self.orchestrator = orchestrator
+        registry = orchestrator.role_registry
+        self.description = (
+            "Delegate a self-contained subtask to an isolated subagent so exploratory noise does not pollute "
+            f"your main prompt cache.\n{registry.render_directory()}"
+        )
+        self.parameters: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "resume_id": {
+                    "type": "string",
+                    "description": "Resume a specific interrupted child in this session, keeping its role and budget.",
+                },
+                "role": _role_schema(registry),
+                "task": {
+                    "type": "string",
+                    "description": "Clear, self-contained instructions and expected deliverable for the subagent.",
+                },
+                "focus_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of focus targets (paths, IDs, or resource keys) for the subagent.",
+                },
+                "max_turns": {
+                    "type": "integer",
+                    "description": "Optional turn budget cap (1-20).",
+                },
+            },
+            "required": ["role", "task"],
+        }
 
     async def execute(
         self,
@@ -119,36 +140,38 @@ class DelegateTaskTool:
 
 class DelegateParallelTool:
     name = "delegate_parallel"
-    description = (
-        "Fan out 2-4 independent subagent tasks concurrently in isolated contexts (e.g. parallel code "
-        "scouting + independent verification). Read-only roles run concurrently; mutating 'coder' tasks "
-        "automatically serialize file writes."
-    )
-    parameters: ClassVar[dict[str, Any]] = {
-        "type": "object",
-        "properties": {
-            "tasks": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 4,
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "role": {"type": "string", "enum": ["explorer", "reviewer", "coder"]},
-                        "task": {"type": "string"},
-                        "focus_files": {"type": "array", "items": {"type": "string"}},
-                        "max_turns": {"type": "integer"},
-                    },
-                    "required": ["role", "task"],
-                },
-                "description": "List of independent subtasks to execute concurrently.",
-            }
-        },
-        "required": ["tasks"],
-    }
+    side_effect = "mutating"
 
     def __init__(self, orchestrator: SubagentOrchestrator) -> None:
         self.orchestrator = orchestrator
+        registry = orchestrator.role_registry
+        self.description = (
+            f"Fan out up to {orchestrator.max_parallel_tasks} independent subagent tasks concurrently in isolated contexts. "
+            "Read-only roles run concurrently; mutating roles serialize side effects automatically.\n"
+            f"{registry.render_directory()}"
+        )
+        self.parameters: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": orchestrator.max_parallel_tasks,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "role": _role_schema(registry),
+                            "task": {"type": "string"},
+                            "focus_files": {"type": "array", "items": {"type": "string"}},
+                            "max_turns": {"type": "integer"},
+                        },
+                        "required": ["role", "task"],
+                    },
+                    "description": "List of independent subtasks to execute concurrently.",
+                }
+            },
+            "required": ["tasks"],
+        }
 
     async def execute(
         self,
@@ -188,7 +211,7 @@ class DelegateParallelTool:
 
 
 class MultiAgentHook(BaseHarnessHook):
-    """Pluggable Subagent-as-Tool hook: attaches delegation tools and static guidance via on_setup."""
+    """Pluggable Subagent-as-Tool hook: attaches RoleRegistry-driven delegation tools and guidance via on_setup."""
 
     name = "multi_agent"
     priority = 40
@@ -197,61 +220,99 @@ class MultiAgentHook(BaseHarnessHook):
         self,
         *,
         max_concurrency: int = 3,
+        max_parallel_tasks: int = 4,
         event_sink: SubagentEventSink | None = None,
         model_override: ModelSpec | None = None,
         role_models: Mapping[SubagentRole, ModelSpec] | None = None,
         auto_heterogeneous_routing: bool = False,
         role_registry: RoleRegistry | None = None,
         inject_guidance: bool = True,
+        coordinator_guidance: str | None = None,
+        child_hooks_factory: ChildHooksFactory | None = None,
     ) -> None:
         self.max_concurrency = max_concurrency
+        self.max_parallel_tasks = max_parallel_tasks
         self.event_sink = event_sink
         self.model_override = model_override
         self.role_models = role_models
         self.auto_heterogeneous_routing = auto_heterogeneous_routing
         self.role_registry = role_registry
         self.inject_guidance = inject_guidance
+        self.coordinator_guidance = coordinator_guidance
+        self.child_hooks_factory = child_hooks_factory
         self.orchestrator: SubagentOrchestrator | None = None
+        self._owner: AgentSession | None = None
 
     def on_setup(self, session: AgentSession) -> None:
+        if self._owner is not None:
+            raise RuntimeError("Create a separate MultiAgentHook per session")
+        self._owner = session
+        guidance = self.coordinator_guidance
+        if self.role_registry is None:
+            from stratum.profiles.coding_roles import (
+                CODING_MULTI_AGENT_GUIDANCE,
+                coding_role_registry,
+            )
+
+            resolved_registry = coding_role_registry()
+            if guidance is None:
+                guidance = CODING_MULTI_AGENT_GUIDANCE
+        else:
+            resolved_registry = self.role_registry
         orchestrator = SubagentOrchestrator(
             session.runtime_context(),
             max_concurrency=self.max_concurrency,
+            max_parallel_tasks=self.max_parallel_tasks,
             event_sink=self.event_sink,
             model_override=self.model_override,
             role_models=self.role_models,
             auto_heterogeneous_routing=self.auto_heterogeneous_routing,
-            role_registry=self.role_registry,
+            role_registry=resolved_registry,
+            child_hooks_factory=self.child_hooks_factory,
         )
         self.orchestrator = orchestrator
-        existing = {t.name for t in session.tools}
         for tool in (DelegateTaskTool(orchestrator), DelegateParallelTool(orchestrator)):
-            if tool.name not in existing:
-                session.tools.append(tool)
+            if session.get_tool(tool.name) is None:
+                session.register_tool(tool)
         if self.inject_guidance:
-            session.append_static_guidance(MULTI_AGENT_COORDINATOR_GUIDANCE)
+            if guidance is None:
+                guidance = build_generic_delegation_guidance(orchestrator.role_registry)
+            if guidance.strip():
+                session.append_static_guidance(guidance)
+
+    def on_teardown(self, session: AgentSession) -> None:
+        if self._owner is not session:
+            return
+        self.orchestrator = None
+        self._owner = None
 
 
 def attach_multi_agent(
     agent: AgentSession,
     *,
     max_concurrency: int = 3,
+    max_parallel_tasks: int = 4,
     event_sink: SubagentEventSink | None = None,
     model_override: ModelSpec | None = None,
     role_models: Mapping[SubagentRole, ModelSpec] | None = None,
     auto_heterogeneous_routing: bool = False,
     role_registry: RoleRegistry | None = None,
     inject_guidance: bool = True,
+    coordinator_guidance: str | None = None,
+    child_hooks_factory: ChildHooksFactory | None = None,
 ) -> SubagentOrchestrator:
     """Attach a pluggable MultiAgentHook and return its SubagentOrchestrator."""
     hook = MultiAgentHook(
         max_concurrency=max_concurrency,
+        max_parallel_tasks=max_parallel_tasks,
         event_sink=event_sink,
         model_override=model_override,
         role_models=role_models,
         auto_heterogeneous_routing=auto_heterogeneous_routing,
         role_registry=role_registry,
         inject_guidance=inject_guidance,
+        coordinator_guidance=coordinator_guidance,
+        child_hooks_factory=child_hooks_factory,
     )
     agent.add_hook(hook)
     assert hook.orchestrator is not None

@@ -13,6 +13,7 @@ from .base import resolve_path, sha256_text, truncate_output
 
 class ReadTool:
     name = "read"
+    side_effect = "read_only"
     description = "Read UTF-8 text from a file with 1-based line numbers. Supports optional offset and limit."
     parameters: ClassVar[dict[str, Any]] = {
         "type": "object",

@@ -44,6 +44,22 @@ class TaskRunMetrics:
     model_patch: str = ""
     trace_path: str | None = None
     suspected_blame: str | None = None
+    main_cost_usd: float = 0.0
+    summary_cost_usd: float = 0.0
+    summary_calls: int = 0
+    summary_prompt_tokens: int = 0
+    peak_summary_prompt_tokens: int = 0
+    peak_summary_output_tokens: int = 0
+    peak_total_tokens: int = 0
+    over_window_total: int = 0
+    over_window_summary_total: int = 0
+    context_window: int = 0
+    over_window_requests: int = 0
+    over_window_summaries: int = 0
+    trimmed_requests: int = 0
+    repeated_reads: int = 0
+    recall_calls: int = 0
+    recall_hits: int = 0
 
 
 def render_markdown_report(
@@ -108,6 +124,29 @@ def render_markdown_report(
                 f"| `{cfg_name}` | {pass_rate:.1f}% | {avg_turns:.1f} | {avg_prompt:,.0f} | "
                 f"{peak_tok:,} | {hit_rate:.1f}% | {missed_tok:,} | {epochs} | {compactions} | "
                 f"${avg_cost:.5f} | {avg_time:.1f} |"
+            )
+
+    if any(row.context_window for row in results):
+        lines.extend([
+            "",
+            "## Context budget per run",
+            "",
+            "Prompt tokens and cache hit rate cover main requests. Total cost includes summaries and subagents. "
+            "Over counts requests above the window by input alone and by input plus output. "
+            "Recall hits indicate nonempty results only.",
+            "",
+            "| Task | Config | Window | Peak in/total | Over in/total | Trimmed | Compactions | Summary calls | "
+            "Summary peak in/out | Summary over in/total | Summary USD | Recall hits/calls | Repeat reads |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for row in results:
+            lines.append(
+                f"| `{row.task_id}` | `{row.config_name}` | {row.context_window:,} | "
+                f"{row.peak_prompt_tokens:,}/{row.peak_total_tokens:,} | {row.over_window_requests}/{row.over_window_total} | "
+                f"{row.trimmed_requests} | {row.compactions} | {row.summary_calls} | "
+                f"{row.peak_summary_prompt_tokens:,}/{row.peak_summary_output_tokens:,} | "
+                f"{row.over_window_summaries}/{row.over_window_summary_total} | {row.summary_cost_usd:.6f} | "
+                f"{row.recall_hits}/{row.recall_calls} | {row.repeated_reads} |"
             )
 
     if len(by_config) >= 2:

@@ -101,5 +101,5 @@ class FauxProvider:
                     stream.push(ToolCallEndEvent(tool_call=block, content_index=idx))
             stream.finish(message)
 
-        asyncio.get_running_loop().create_task(_run())
+        stream.start(_run())
         return stream

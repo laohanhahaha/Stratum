@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 ApiType = Literal[
     "openai-completions",
@@ -33,6 +35,45 @@ class TextContent:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageContent:
+    """A durable image reference with a text projection for summaries and text-only models."""
+
+    url: str
+    mime_type: str = "image/png"
+    alt: str = ""
+    type: Literal["image"] = field(init=False, default="image")
+
+    def __post_init__(self) -> None:
+        parsed = urlsplit(self.url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or len(self.url) > 4096 or any(char.isspace() for char in self.url)):
+            raise ValueError("Use an HTTPS image reference without credentials or inline data")
+        if self.mime_type not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
+            raise ValueError("Unsupported image MIME type")
+        if len(self.alt) > 1024:
+            raise ValueError("Image description exceeds 1024 characters")
+
+    @property
+    def text(self) -> str:
+        return f"[Image reference: {self.alt or self.mime_type}]"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": self.type, "url": self.url, "mime_type": self.mime_type, "alt": self.alt}
+
+
+InputBlock = TextContent | ImageContent
+PromptContent = str | tuple[InputBlock, ...]
+
+
+def _input_block(data: dict[str, Any]) -> InputBlock:
+    if data.get("type", "text") == "text":
+        return TextContent(text=str(data.get("text", "")))
+    if data["type"] == "image":
+        return ImageContent(data["url"], data.get("mime_type", "image/png"), data.get("alt", ""))
+    raise ValueError(f"Invalid input block type: {data['type']!r}")
+
+
+@dataclass(frozen=True, slots=True)
 class ThinkingContent:
     thinking: str
     signature: str | None = None
@@ -51,6 +92,7 @@ class ToolCallContent:
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
     type: Literal["tool_call"] = "tool_call"
+    resolved_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +100,7 @@ class ToolCallContent:
             "id": self.id,
             "name": self.name,
             "arguments": self.arguments,
+            **({"resolved_name": self.resolved_name} if self.resolved_name else {}),
         }
 
 
@@ -80,6 +123,7 @@ def content_block_from_dict(data: dict[str, Any]) -> ContentBlock:
             id=str(data["id"]),
             name=str(data["name"]),
             arguments=args if isinstance(args, dict) else {},
+            resolved_name=data.get("resolved_name"),
         )
     raise ValueError(f"Unknown content block type: {block_type!r}")
 
@@ -133,6 +177,22 @@ class Usage:
     def total_tokens(self) -> int:
         return self.prompt_tokens + self.output_tokens
 
+    @classmethod
+    def combine(cls, items: Sequence[Usage]) -> Usage:
+        return cls(
+            input_tokens=sum(item.input_tokens for item in items),
+            output_tokens=sum(item.output_tokens for item in items),
+            cache_read_tokens=sum(item.cache_read_tokens for item in items),
+            cache_write_tokens=sum(item.cache_write_tokens for item in items),
+            reasoning_tokens=sum(item.reasoning_tokens for item in items),
+            cost=CostBreakdown(
+                input=sum(item.cost.input for item in items),
+                output=sum(item.cost.output for item in items),
+                cache_read=sum(item.cost.cache_read for item in items),
+                cache_write=sum(item.cost.cache_write for item in items),
+            ),
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "input_tokens": self.input_tokens,
@@ -178,6 +238,7 @@ class ModelSpec:
     base_url: str | None = None
     supports_reasoning: bool = False
     supports_cache_control: bool = False
+    supports_images: bool = False
 
     @property
     def key(self) -> str:
@@ -201,11 +262,12 @@ class ToolSchema:
     name: str
     description: str
     parameters: dict[str, Any]
+    kind: Literal["function", "search", "gateway"] = "function"
 
 
 @dataclass(frozen=True, slots=True)
 class UserMessage:
-    content: str | tuple[TextContent, ...]
+    content: PromptContent
     timestamp: int = field(default_factory=now_ms)
     cache_breakpoint: CacheBreakpoint | None = None
     role: Literal["user"] = "user"
@@ -268,7 +330,7 @@ class AssistantMessage:
 class ToolResultMessage:
     tool_call_id: str
     tool_name: str
-    content: tuple[TextContent, ...]
+    content: tuple[InputBlock, ...]
     is_error: bool = False
     details: dict[str, Any] = field(default_factory=dict)
     timestamp: int = field(default_factory=now_ms)
@@ -294,15 +356,25 @@ class ToolResultMessage:
 LLMMessage = UserMessage | AssistantMessage | ToolResultMessage
 
 
+def image_blocks(message: UserMessage | ToolResultMessage) -> tuple[ImageContent, ...]:
+    if isinstance(message.content, str):
+        return ()
+    return tuple(block for block in message.content if isinstance(block, ImageContent))
+
+
+def input_blocks(message: UserMessage | ToolResultMessage, model: ModelSpec) -> tuple[InputBlock, ...]:
+    if model.supports_images and not isinstance(message.content, str) and image_blocks(message):
+        return message.content
+    return (TextContent(message.text),)
+
+
 def llm_message_from_dict(data: dict[str, Any]) -> LLMMessage:
     role = data.get("role")
     ts = int(data.get("timestamp", now_ms()))
     if role == "user":
         raw_content = data.get("content", "")
         if isinstance(raw_content, list):
-            content: str | tuple[TextContent, ...] = tuple(
-                TextContent(text=str(item.get("text", ""))) for item in raw_content if isinstance(item, dict)
-            )
+            content: PromptContent = tuple(_input_block(item) for item in raw_content if isinstance(item, dict))
         else:
             content = str(raw_content)
         return UserMessage(content=content, timestamp=ts)
@@ -323,14 +395,12 @@ def llm_message_from_dict(data: dict[str, Any]) -> LLMMessage:
         )
     if role == "tool_result":
         raw_blocks = data.get("content", [])
-        blocks = tuple(
-            TextContent(text=str(b.get("text", ""))) for b in raw_blocks if isinstance(b, dict)
-        )
+        inputs = tuple(_input_block(block) for block in raw_blocks if isinstance(block, dict))
         details = data.get("details")
         return ToolResultMessage(
             tool_call_id=str(data["tool_call_id"]),
             tool_name=str(data["tool_name"]),
-            content=blocks,
+            content=inputs,
             is_error=bool(data.get("is_error", False)),
             details=details if isinstance(details, dict) else {},
             timestamp=ts,

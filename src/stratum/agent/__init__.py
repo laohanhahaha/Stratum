@@ -1,23 +1,52 @@
+"""Stratum Kernel agent execution package (domain-agnostic runtime, loop, hooks, and multi-agent core)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .assembly import AssembledCodingAgent, CodingAgentConfig, build_coding_agent
 from .budget import BudgetCheckResult, BudgetConfig, BudgetStopReason, BudgetTracker
+from .catalog import (
+    DEFAULT_RESOURCE_OWNER,
+    GuidanceCatalog,
+    GuidanceEntry,
+    ToolCatalog,
+    ToolEntry,
+)
+from .context_policy import (
+    ContextPolicy,
+    ContextTurn,
+    async_compaction,
+    compaction_only,
+    session_async_compaction,
+)
+from .contracts import (
+    AccessPolicy,
+    ApprovalCallback,
+    ApprovalRequest,
+    RecoveryCheckResult,
+    RecoveryVerifier,
+    RollbackProvider,
+)
 from .hooks import (
     BaseHarnessHook,
     CallbackHook,
-    CheckpointHook,
     ContextGovernanceHook,
-    DiffDiagnosticsHook,
     HarnessHook,
+    HookExecutionError,
     HookPipeline,
     PolicyHook,
     UsageLedger,
+    hook_resource_owner,
 )
 from .loop import agent_loop, run_agent_loop
 from .multi_agent import (
     DEFAULT_SCOUT_MODEL_MAP,
     DELEGATION_TOOL_NAMES,
-    READ_ONLY_TOOL_NAMES,
-    ROLE_SPECS,
     AgentRoleSpec,
-    BuiltInSubagentRole,
+    ChildHooksFactory,
+    RoleContributorsFactory,
+    RoleHooksFactory,
     RoleRegistry,
     SubagentEventSink,
     SubagentOrchestrator,
@@ -27,7 +56,12 @@ from .multi_agent import (
     SubagentTaskSpec,
     default_scout_model_for,
 )
-from .runtime import DEFAULT_SYSTEM_PROMPT, AgentSession, ContextDiagnosticsSnapshot, RuntimeContext
+from .runtime import (
+    DEFAULT_KERNEL_SYSTEM_PROMPT,
+    AgentSession,
+    ContextDiagnosticsSnapshot,
+    RuntimeContext,
+)
 from .trace import (
     ActiveSpan,
     BlameCategory,
@@ -62,17 +96,47 @@ from .types import (
     ToolExecutionEndEvent,
     ToolExecutionMode,
     ToolExecutionStartEvent,
+    ToolSideEffect,
     TurnEndEvent,
     TurnStartEvent,
+    is_read_only_tool,
+    tool_side_effect,
     tool_to_schema,
 )
 
+
+def __getattr__(name: str) -> Any:
+    """Lazy compatibility lookups for symbols moved to `stratum.plugins` and `stratum.profiles`."""
+    if name == "DEFAULT_SYSTEM_PROMPT":
+        from stratum.profiles.coding import CODING_SYSTEM_PROMPT
+
+        return CODING_SYSTEM_PROMPT
+    if name == "DiffDiagnosticsHook":
+        from stratum.plugins.diagnostics import DiffDiagnosticsHook
+
+        return DiffDiagnosticsHook
+    if name == "CheckpointHook":
+        from stratum.plugins.checkpoint import CheckpointHook
+
+        return CheckpointHook
+    if name in ("ROLE_SPECS", "READ_ONLY_TOOL_NAMES", "BuiltInSubagentRole"):
+        from stratum.profiles import coding_roles
+
+        mapping = {
+            "ROLE_SPECS": coding_roles.CODING_ROLE_SPECS,
+            "READ_ONLY_TOOL_NAMES": coding_roles.CODING_READ_ONLY_TOOL_NAMES,
+            "BuiltInSubagentRole": coding_roles.BuiltInSubagentRole,
+        }
+        return mapping[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
+    "DEFAULT_KERNEL_SYSTEM_PROMPT",
+    "DEFAULT_RESOURCE_OWNER",
     "DEFAULT_SCOUT_MODEL_MAP",
-    "DEFAULT_SYSTEM_PROMPT",
     "DELEGATION_TOOL_NAMES",
-    "READ_ONLY_TOOL_NAMES",
-    "ROLE_SPECS",
+    "AccessPolicy",
     "ActiveSpan",
     "AfterToolCallHook",
     "AfterToolCallResult",
@@ -85,6 +149,9 @@ __all__ = [
     "AgentStartEvent",
     "AgentTool",
     "AgentToolResult",
+    "ApprovalCallback",
+    "ApprovalRequest",
+    "AssembledCodingAgent",
     "AssistantStreamForwardEvent",
     "BaseHarnessHook",
     "BeforeToolCallHook",
@@ -96,19 +163,28 @@ __all__ = [
     "BudgetStopReason",
     "BudgetTracker",
     "BuildRequestHook",
-    "BuiltInSubagentRole",
     "CallbackHook",
-    "CheckpointHook",
+    "ChildHooksFactory",
+    "CodingAgentConfig",
     "ContextDiagnosticsSnapshot",
     "ContextGovernanceHook",
-    "DiffDiagnosticsHook",
+    "ContextPolicy",
+    "ContextTurn",
+    "GuidanceCatalog",
+    "GuidanceEntry",
     "HarnessHook",
+    "HookExecutionError",
     "HookPipeline",
     "MessageEndEvent",
     "OnMessageCompleteHook",
     "PolicyHook",
     "PrepareNextTurnHook",
+    "RecoveryCheckResult",
+    "RecoveryVerifier",
+    "RoleContributorsFactory",
+    "RoleHooksFactory",
     "RoleRegistry",
+    "RollbackProvider",
     "RuntimeContext",
     "SpanKind",
     "SpanLayer",
@@ -119,10 +195,13 @@ __all__ = [
     "SubagentRunRecord",
     "SubagentStatus",
     "SubagentTaskSpec",
+    "ToolCatalog",
     "ToolDecisionKind",
+    "ToolEntry",
     "ToolExecutionEndEvent",
     "ToolExecutionMode",
     "ToolExecutionStartEvent",
+    "ToolSideEffect",
     "TraceRecorder",
     "TraceSpan",
     "TraceSummary",
@@ -131,8 +210,15 @@ __all__ = [
     "UsageLedger",
     "agent_loop",
     "analyze_trace",
+    "async_compaction",
+    "build_coding_agent",
+    "compaction_only",
     "default_scout_model_for",
     "format_trace_timeline",
+    "hook_resource_owner",
+    "is_read_only_tool",
     "run_agent_loop",
+    "session_async_compaction",
+    "tool_side_effect",
     "tool_to_schema",
 ]

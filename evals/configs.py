@@ -3,9 +3,12 @@ semantic, epoch-gated masking, full cache-aware, and single vs. multi-agent rout
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from stratum.context import CompactionSettings, MaskingPolicy, PrefixLayoutConfig
+from stratum.agent import ContextPolicy, async_compaction, compaction_only, session_async_compaction
+from stratum.context import CompactionSettings, PrefixLayoutConfig
+
+from .legacy_masking import LegacyMaskingHook, MaskingPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,6 +23,13 @@ class AblationConfig:
     compaction_settings: CompactionSettings
     enable_multi_agent: bool = False
     heterogeneous_routing: bool = False
+    context_policy: ContextPolicy | None = compaction_only
+    enable_session_recall: bool | None = None
+
+    def legacy_hooks(self) -> list[LegacyMaskingHook]:
+        if self.context_policy is None or not self.masking_policy.enabled:
+            return []
+        return [LegacyMaskingHook(self.masking_policy)]
 
 
 ABLATION_CONFIGS: dict[str, AblationConfig] = {
@@ -153,10 +163,84 @@ ABLATION_CONFIGS: dict[str, AblationConfig] = {
     ),
 }
 
+ABLATION_CONFIGS["compaction_only"] = replace(
+    ABLATION_CONFIGS["cache_aware_full"],
+    name="compaction_only",
+    description="Same tools, diagnostics and cache layout as cache_aware_full, with only threshold compaction.",
+    masking_policy=MaskingPolicy(enabled=False),
+    context_policy=compaction_only,
+)
+ABLATION_CONFIGS["no_diagnostics"] = replace(
+    ABLATION_CONFIGS["cache_aware_full"],
+    name="no_diagnostics",
+    description="Single-variable ablation: cache_aware_full with DiffDiagnosticsHook disabled.",
+    enable_diagnostics=False,
+)
+ABLATION_CONFIGS["no_repo_map"] = replace(
+    ABLATION_CONFIGS["cache_aware_full"],
+    name="no_repo_map",
+    description="Single-variable ablation: cache_aware_full with Zone B frozen RepoMap disabled.",
+    inject_repo_map=False,
+)
+ABLATION_CONFIGS["no_context_policy"] = replace(
+    ABLATION_CONFIGS["cache_aware_full"],
+    name="no_context_policy",
+    description="Single-variable ablation: cache_aware_full with ContextGovernanceHook disabled.",
+    context_policy=None,
+)
+
 DEFAULT_CONTEXT_ABLATION: tuple[str, ...] = (
     "baseline",
     "semantic",
     "naive_per_turn_masking",
     "masking",
     "cache_aware_full",
+)
+
+
+def restricted_context_configs(window_k: int) -> dict[str, AblationConfig]:
+    window = window_k * (1000 if window_k in (200, 272) else 1024)
+    settings = CompactionSettings(
+        max_context_tokens=window,
+        reserve_tokens=window // 8,
+        keep_recent_tokens=window // 4,
+        summary_max_tokens=768,
+        trigger_ratio=0.8,
+    )
+    common = replace(ABLATION_CONFIGS["cache_aware_full"], enable_session_recall=False, context_policy=None)
+    restricted = replace(common, compaction_settings=settings)
+    layered = replace(restricted, context_policy=compaction_only)
+    configs = (
+        replace(common, name="window_reference", description="Model window, no history projection or recall."),
+        replace(restricted, name=f"truncate_{window_k}k", description="Keep the task and most recent tool groups."),
+        replace(restricted, name=f"summary_{window_k}k", description="Structured summary.", context_policy=compaction_only, masking_policy=MaskingPolicy(enabled=False)),
+        replace(layered, name=f"layered_{window_k}k", description="Structured summary and Epoch collapse."),
+        replace(layered, name=f"recall_{window_k}k", description="Layered with session recall.", enable_session_recall=True),
+    )
+    return {config.name: config for config in configs}
+
+
+RESIDENT_WINDOWS_K = (128, 200, 272)
+RESTRICTED_WINDOWS_K = (8, 16, 32, 64, 96, *RESIDENT_WINDOWS_K)
+
+for window_k in RESTRICTED_WINDOWS_K:
+    ABLATION_CONFIGS.update(restricted_context_configs(window_k))
+
+for window_k in RESIDENT_WINDOWS_K:
+    base = ABLATION_CONFIGS[f"summary_{window_k}k"]
+    for strategy, policy in (("sync", compaction_only), ("async", async_compaction), ("session_async", session_async_compaction)):
+        name = f"{strategy}_{window_k}k"
+        ABLATION_CONFIGS[name] = replace(
+            base, name=name, context_policy=policy, description=f"{strategy} compaction at {window_k}K",
+            compaction_settings=replace(base.compaction_settings, target_ratio=0.35, guard_window=True),
+        )
+
+PLUGGABLE_HARNESS_ABLATION: tuple[str, ...] = (
+    "baseline",
+    "no_diagnostics",
+    "no_repo_map",
+    "compaction_only",
+    "naive_per_turn_masking",
+    "cache_aware_full",
+    "multi_agent_same",
 )

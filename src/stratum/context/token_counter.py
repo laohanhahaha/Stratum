@@ -16,10 +16,12 @@ from stratum.ai.types import (
     ToolResultMessage,
     ToolSchema,
     UserMessage,
+    image_blocks,
 )
 from stratum.session.entries import BranchSummaryEntry, CompactionEntry, MessageEntry, SessionEntry
 
 MESSAGE_FRAMING_TOKENS = 6
+ESTIMATED_IMAGE_TOKENS = 1536
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -29,15 +31,21 @@ def estimate_text_tokens(text: str) -> int:
     """
     if not text:
         return 0
+    if text.isascii():
+        return (len(text) + 3) // 4
     ascii_chars = sum(1 for ch in text if ord(ch) < 128)
     non_ascii_chars = len(text) - ascii_chars
     return max(1, math.ceil(ascii_chars / 4.0 + non_ascii_chars / 1.5))
 
 
+def estimate_input_tokens(msg: UserMessage | ToolResultMessage) -> int:
+    return estimate_text_tokens(msg.text) + ESTIMATED_IMAGE_TOKENS * len(image_blocks(msg))
+
+
 def estimate_message_tokens(msg: LLMMessage) -> int:
     tokens = MESSAGE_FRAMING_TOKENS
     if isinstance(msg, UserMessage):
-        tokens += estimate_text_tokens(msg.text)
+        tokens += estimate_input_tokens(msg)
     elif isinstance(msg, AssistantMessage):
         for blk in msg.content:
             if isinstance(blk, TextContent):
@@ -48,15 +56,16 @@ def estimate_message_tokens(msg: LLMMessage) -> int:
                 args_json = json.dumps(blk.arguments, ensure_ascii=False)
                 tokens += estimate_text_tokens(blk.name) + estimate_text_tokens(args_json) + 8
     elif isinstance(msg, ToolResultMessage):
-        tokens += estimate_text_tokens(msg.tool_name) + estimate_text_tokens(msg.text) + 4
+        tokens += estimate_text_tokens(msg.tool_name) + estimate_input_tokens(msg) + 4
     return tokens
 
 
 def estimate_entry_tokens(entry: SessionEntry) -> int:
     if isinstance(entry, MessageEntry):
-        return estimate_message_tokens(entry.message)
+        return estimate_message_tokens(entry.visible_message)
     if isinstance(entry, CompactionEntry):
-        return estimate_text_tokens(entry.summary) + MESSAGE_FRAMING_TOKENS
+        return (estimate_text_tokens(entry.summary) + estimate_text_tokens(str(entry.details.get("repo_map", "")))
+                + int(entry.details.get("retained_tokens", 0)) + MESSAGE_FRAMING_TOKENS)
     if isinstance(entry, BranchSummaryEntry):
         return estimate_text_tokens(entry.summary) + MESSAGE_FRAMING_TOKENS
     return 0
@@ -81,6 +90,7 @@ def estimate_branch_context_tokens(
     *,
     system_blocks: Sequence[SystemBlock] = (),
     tools: Sequence[ToolSchema] = (),
+    guard: bool = False,
 ) -> int:
     """
     Estimate current active context size on a branch.
@@ -107,12 +117,25 @@ def estimate_branch_context_tokens(
                 last_usage_tokens = msg.usage.total_tokens
                 break
 
+    measured = 0
     if last_usage_idx >= 0:
         trailing = sum(estimate_entry_tokens(e) for e in branch[last_usage_idx + 1 :])
-        return last_usage_tokens + trailing
+        measured = last_usage_tokens + trailing
+        if not guard:
+            return measured
 
-    # Fallback: estimate from active segment directly
     start_idx = max(0, last_compaction_idx)
-    segment_tokens = sum(estimate_entry_tokens(e) for e in branch[start_idx:])
+    segment_tokens = sum(estimate_entry_tokens(entry) for entry in branch[start_idx:])
+    if last_compaction_idx >= 0:
+        compaction = branch[last_compaction_idx]
+        assert isinstance(compaction, CompactionEntry)
+        kept = next(
+            (index for index, entry in enumerate(branch[:last_compaction_idx]) if entry.id == compaction.first_kept_entry_id),
+            last_compaction_idx,
+        )
+        segment_tokens += sum(
+            estimate_entry_tokens(entry) for entry in branch[kept:last_compaction_idx]
+            if isinstance(entry, (MessageEntry, BranchSummaryEntry))
+        )
     overhead = estimate_context_tokens([], system_blocks=system_blocks, tools=tools)
-    return overhead + segment_tokens
+    return max(measured, overhead + segment_tokens)

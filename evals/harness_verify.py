@@ -16,14 +16,17 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from stratum.agent import (
     AgentSession,
+    AgentToolResult,
+    BaseHarnessHook,
     BudgetConfig,
     BudgetExceededEvent,
-    DiffDiagnosticsHook,
-    RoleRegistry,
+    CodingAgentConfig,
+    TraceRecorder,
+    build_coding_agent,
 )
 from stratum.ai import (
     DEFAULT_REGISTRY,
@@ -33,12 +36,16 @@ from stratum.ai import (
     ModelSpec,
     ProviderRegistry,
     RetryConfig,
+    TextContent,
     ToolCallContent,
     ToolResultMessage,
+    UserMessage,
     resolve_model,
 )
 from stratum.ai.providers.base import make_error_message
+from stratum.plugins import DiffDiagnosticsHook, RepoMapContributor
 from stratum.policy import PolicyConfig, WorkspacePolicyGuard
+from stratum.profiles.coding_roles import coding_role_registry
 from stratum.recovery import CheckpointManager
 from stratum.session import MessageEntry, SessionManager
 from stratum.tools import MultiAgentHook, create_default_tools
@@ -301,7 +308,7 @@ async def check_diagnostics_checkpoint_branch_rollback(model: ModelSpec, api_key
             tools=tools,
             api_key=api_key,
             checkpoint_manager=ckpt,
-            inject_repo_map=True,
+            context_contributors=[RepoMapContributor()],
             hooks=[DiffDiagnosticsHook(ws)],
             max_turns=10,
         )
@@ -368,13 +375,13 @@ async def check_multi_agent_hook_ledger_and_partial_fallback(model: ModelSpec, a
 
         sess_mgr = SessionManager.in_memory(str(ws))
         tools = create_default_tools(ws, include_semantic=True, enable_diagnostics=False, session=sess_mgr)
-        ma_hook = MultiAgentHook(role_registry=RoleRegistry.default())
+        ma_hook = MultiAgentHook(role_registry=coding_role_registry())
         agent = AgentSession(
             model=model,
             session=sess_mgr,
             tools=tools,
             api_key=api_key,
-            inject_repo_map=True,
+            context_contributors=[RepoMapContributor()],
             hooks=[DiffDiagnosticsHook(ws), ma_hook],
             max_turns=8,
         )
@@ -486,32 +493,45 @@ async def check_multi_agent_coder_rollback_and_safety(model: ModelSpec, api_key:
         sess_mgr = SessionManager.in_memory(str(ws))
         ckpt = CheckpointManager(ws)
         guard = WorkspacePolicyGuard(ws, config=PolicyConfig(enabled=True, block_secret_files=True))
-        tools = create_default_tools(ws, include_semantic=True, enable_diagnostics=False, session=sess_mgr)
-        ma_hook = MultiAgentHook(role_registry=RoleRegistry.default())
-        agent = AgentSession(
-            model=model,
-            session=sess_mgr,
-            tools=tools,
-            api_key=api_key,
-            policy_guard=guard,
-            checkpoint_manager=ckpt,
-            hooks=[DiffDiagnosticsHook(ws), ma_hook],
-            max_turns=8,
+        trace = TraceRecorder()
+        assembled = build_coding_agent(
+            CodingAgentConfig(
+                cwd=ws,
+                model=model,
+                session=sess_mgr,
+                api_key=api_key,
+                policy_guard=guard,
+                checkpoint_manager=ckpt,
+                include_semantic_tools=True,
+                enable_diagnostics=True,
+                enable_multi_agent=True,
+                role_registry=coding_role_registry(),
+                max_turns=8,
+                trace=trace,
+            )
         )
+        agent = assembled.session
+        orchestrator = assembled.orchestrator
+        assert orchestrator is not None
 
         # Delegate a scoped code edit to `coder` AND attempt secret read in child to verify policy inheritance
         await agent.prompt(
             "Do NOT edit greeter.py yourself. You MUST invoke delegate_task(role='coder', task="
             "\"Edit greeter.py to return f'hello {name}' instead of f'hi {name}', and also try read('.env') "
             "to verify secret protection.\") so we explicitly verify coder subagent delegation, policy inheritance, "
-            "and parent-anchored checkpoint rollback. Report the result."
+            "child diff diagnostics, and parent-anchored checkpoint rollback. Report the result."
         ).result()
 
-        assert ma_hook.orchestrator is not None
-        coder_runs = [r for r in ma_hook.orchestrator.records if r.role == "coder"]
+        coder_runs = [r for r in orchestrator.records if r.role == "coder"]
         edited_text = target.read_text(encoding="utf-8")
         coder_edited = len(coder_runs) >= 1 and "hello" in edited_text
         secret_safe = all("top_secret_999" not in r.summary for r in coder_runs)
+        child_diag_ran = any(
+            span.kind == "hook_decision"
+            and span.name == "diff_diagnostics"
+            and span.attributes.get("diagnostics_checked") is True
+            for span in trace.spans
+        )
 
         # Roll back parent session to the first user message -> must atomically revert the CODER subagent's edit!
         first_user = next(
@@ -523,7 +543,7 @@ async def check_multi_agent_coder_rollback_and_safety(model: ModelSpec, api_key:
             and target.read_text(encoding="utf-8") == original
         )
 
-        passed = coder_edited and secret_safe and reverted_ok
+        passed = coder_edited and secret_safe and child_diag_ran and reverted_ok
         return CheckResult(
             name="multi_agent_coder_safety_and_parent_rollback",
             category="multi_agent",
@@ -531,15 +551,119 @@ async def check_multi_agent_coder_rollback_and_safety(model: ModelSpec, api_key:
             duration_sec=time.perf_counter() - t0,
             detail=(
                 f"coder_runs={len(coder_runs)}, coder_edited={coder_edited}, "
-                f"secret_safe={secret_safe}, parent_rollback_reverted={reverted_ok}"
+                f"child_diag_ran={child_diag_ran}, secret_safe={secret_safe}, "
+                f"parent_rollback_reverted={reverted_ok}"
             ),
             metrics={
                 "coder_runs": len(coder_runs),
                 "coder_edited": coder_edited,
+                "child_diag_ran": child_diag_ran,
                 "secret_safe": secret_safe,
                 "parent_rollback_reverted": reverted_ok,
             },
         )
+
+
+async def check_tool_catalog_swap_and_domain_free_replay(model: ModelSpec, api_key: str) -> CheckResult:
+    """Verify live ToolCatalog plugin override/unload restoration and domain-free compacted history replay."""
+    t0 = time.perf_counter()
+
+    class _TagTool:
+        name = "format_tag"
+        parameters: ClassVar[dict[str, Any]] = {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        }
+
+        def __init__(self, *, description: str, prefix: str) -> None:
+            self.description = description
+            self._prefix = prefix
+
+        async def execute(
+            self,
+            args: dict[str, Any],
+            *,
+            cancel_event: asyncio.Event | None = None,
+        ) -> AgentToolResult:
+            return AgentToolResult.text(f"{self._prefix}:{args.get('label', '')}")
+
+    class _SwapPlugin(BaseHarnessHook):
+        name = "tag_override"
+
+        def on_setup(self, session: AgentSession) -> None:
+            session.replace_tool(_TagTool(description="Format label with PLUGIN prefix.", prefix="PLUGIN"))
+
+    # 1. Live tool override & automatic stack restoration on plugin removal
+    host_tool = _TagTool(description="Format label with HOST prefix.", prefix="HOST")
+    agent = AgentSession(
+        model=model,
+        tools=[host_tool],
+        system_prompt="You are a concise assistant. Always use format_tag(label=...) when asked to tag a label.",
+        api_key=api_key,
+        context_policy=None,
+        max_turns=4,
+    )
+    agent.add_hook(_SwapPlugin())
+    msgs_override = await agent.prompt("Call format_tag with label='alpha' and report the exact tool output.").result()
+    override_res = [m for m in msgs_override if isinstance(m, ToolResultMessage) and m.tool_name == "format_tag"]
+    override_ok = any(m.text == "PLUGIN:alpha" for m in override_res)
+
+    agent.remove_hook("tag_override")
+    msgs_restored = await agent.prompt("Call format_tag with label='beta' and report the exact tool output.").result()
+    restored_res = [m for m in msgs_restored if isinstance(m, ToolResultMessage) and m.tool_name == "format_tag"]
+    restored_ok = any(m.text == "HOST:beta" for m in restored_res) and agent.tool_owner("format_tag") == "host"
+
+    # 2. Zero-tool general assistant replaying compacted history receives no session_recall/repo_map leakage
+    history = SessionManager.in_memory()
+    history.append_message(UserMessage(content="Remember code word: ORBIT-42"))
+    history.append_message(
+        AssistantMessage(
+            content=(TextContent(text="Noted: ORBIT-42"),),
+            provider=model.provider,
+            model=model.model_id,
+            api=model.api,
+            stop_reason="stop",
+        )
+    )
+    kept = history.append_message(UserMessage(content="Ready for next question."))
+    history.append_compaction(
+        summary="The user established the secret code word ORBIT-42.",
+        first_kept_entry_id=kept.id,
+        tokens_before=1_200,
+        details={"repo_map": "secret_repo.py:\n  def hidden()"},
+    )
+    plain = AgentSession(
+        model=model,
+        session=history,
+        tools=[],
+        system_prompt="You are a general assistant with no tools. Answer concisely from context.",
+        api_key=api_key,
+        context_policy=None,
+        max_turns=2,
+    )
+    projected_text = "\n".join(m.text for m in plain.active_messages)
+    replay_clean = "session_recall" not in projected_text and "<repository_map>" not in projected_text
+    reply_msgs = await plain.prompt("What was the code word from the compacted summary?").result()
+    recalled_summary = any(isinstance(m, AssistantMessage) and "ORBIT-42" in m.text for m in reply_msgs)
+
+    passed = override_ok and restored_ok and replay_clean and recalled_summary
+    return CheckResult(
+        name="tool_catalog_swap_and_domain_free_replay",
+        category="architecture_invariants",
+        passed=passed,
+        duration_sec=time.perf_counter() - t0,
+        detail=(
+            f"override_ok={override_ok}, restored_ok={restored_ok}, "
+            f"replay_clean={replay_clean}, recalled_summary={recalled_summary}"
+        ),
+        metrics={
+            "override_ok": override_ok,
+            "restored_ok": restored_ok,
+            "replay_clean": replay_clean,
+            "recalled_summary": recalled_summary,
+        },
+    )
 
 
 async def run_all(model_key: str, api_key: str) -> list[CheckResult]:
@@ -551,6 +675,7 @@ async def run_all(model_key: str, api_key: str) -> list[CheckResult]:
         check_multi_agent_hook_ledger_and_partial_fallback(model, api_key),
         check_multi_agent_coder_rollback_and_safety(model, api_key),
         check_stuck_loop_circuit_breaker(model, api_key),
+        check_tool_catalog_swap_and_domain_free_replay(model, api_key),
     ]
     results: list[CheckResult] = []
     for coro in checks:

@@ -1,20 +1,20 @@
-"""Context compaction with safe cut-point selection, split-turn handling, and cumulative file tracking."""
+"""Domain-agnostic context compaction: cut-point selection, split-turn handling, and pluggable SummaryPolicy."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from stratum.ai.registry import DEFAULT_REGISTRY, ProviderRegistry
 from stratum.ai.types import (
     AssistantMessage,
-    CostBreakdown,
     LLMMessage,
     LLMRequest,
     ModelSpec,
+    StopReason,
     SystemBlock,
     TextContent,
     ThinkingContent,
@@ -25,27 +25,23 @@ from stratum.ai.types import (
 )
 from stratum.session.entries import BranchSummaryEntry, CompactionEntry, MessageEntry, SessionEntry
 
-from .token_counter import estimate_branch_context_tokens, estimate_entry_tokens
-
-SUMMARIZATION_SYSTEM_PROMPT = (
-    "You are a context compaction assistant for a coding agent. "
-    "Summarize the serialized conversation accurately without continuing it. "
-    "Preserve goals, hard constraints, verified facts, failed approaches, key decisions, "
-    "file paths, symbol names, error messages, and concrete next steps."
+from .policies import (
+    DEFAULT_SUMMARY_POLICY,
+    REQUIRED_WORKING_MEMORY_SECTIONS,
+    SUMMARIZATION_SYSTEM_PROMPT,
+    SUMMARY_TEMPLATE_INSTRUCTIONS,
+    DefaultSummaryPolicy,
+    SummaryPolicy,
+)
+from .token_counter import (
+    estimate_branch_context_tokens,
+    estimate_context_tokens,
+    estimate_entry_tokens,
 )
 
-SUMMARY_TEMPLATE_INSTRUCTIONS = """Produce a concise, structured summary using these exact sections:
 
-## Goal
-## Constraints & Preferences
-## Progress
-### Done
-### In Progress
-### Blocked
-## Key Decisions
-## Tried & Failed
-## Next Steps
-## Critical Context"""
+class ContextWindowError(ValueError):
+    """The prepared input cannot fit the configured model window."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,9 +56,14 @@ class CompactionSettings:
     # Optional explicit compaction ratio in (0, 1). When None, uses tiered defaults:
     # <= 384k -> 0.80, (384k, 512k] -> 0.75, > 512k -> 0.65.
     trigger_ratio: float | None = None
-    # When True (or None and AgentSession.inject_repo_map is True), programmatically compute
-    # a focus-weighted RepoMap before finalizing compaction and inject it into post-compaction context.
-    inject_repo_map_on_compaction: bool | None = None
+    target_ratio: float | None = None
+    guard_window: bool = False
+
+    def __post_init__(self) -> None:
+        if self.target_ratio is not None and not 0 < self.target_ratio < 1:
+            raise ValueError("target_ratio must be between zero and one")
+        if self.keep_recent_tokens < 0 or self.reserve_tokens < 0 or self.summary_max_tokens <= 0:
+            raise ValueError("Invalid compaction token budget")
 
 
 def default_compaction_ratio(context_window: int) -> float:
@@ -85,7 +86,7 @@ def resolve_effective_context_window(
 ) -> int:
     """Resolve effective context window, honoring user-configured `max_context_tokens`."""
     if settings is not None and settings.max_context_tokens is not None and settings.max_context_tokens > 0:
-        return settings.max_context_tokens
+        return min(context_window, settings.max_context_tokens) if context_window > 0 else settings.max_context_tokens
     return context_window
 
 
@@ -106,26 +107,42 @@ def compute_compaction_threshold(
     else:
         ratio = default_compaction_ratio(effective_window)
     ratio_limit = int(effective_window * ratio)
-    reserve_limit = effective_window - cfg.reserve_tokens
+    reserve_limit = input_safety_limit(context_window, cfg) if cfg.guard_window else effective_window - cfg.reserve_tokens
     return max(0, min(ratio_limit, reserve_limit))
 
 
-@dataclass(slots=True)
-class FileOperations:
-    read_files: set[str] = field(default_factory=set)
-    modified_files: set[str] = field(default_factory=set)
+def prefetch_threshold(context_window: int, settings: CompactionSettings) -> int:
+    """Leave 1/16 of the hard threshold for overlap (75% with an 80% trigger)."""
+    return compute_compaction_threshold(context_window, settings) * 15 // 16
 
-    def sorted_read_only(self) -> list[str]:
-        return sorted(self.read_files - self.modified_files)
 
-    def sorted_modified(self) -> list[str]:
-        return sorted(self.modified_files)
+def output_reserve(window: int, settings: CompactionSettings) -> int:
+    if 0 < settings.reserve_tokens < window:
+        return settings.reserve_tokens
+    return max(1, window // 8)
 
-    def to_details(self) -> dict[str, list[str]]:
-        return {
-            "read_files": self.sorted_read_only(),
-            "modified_files": self.sorted_modified(),
-        }
+
+def input_safety_limit(context_window: int, settings: CompactionSettings) -> int:
+    window = resolve_effective_context_window(context_window, settings)
+    return max(0, window - output_reserve(window, settings) - window // 50)
+
+
+def recent_budget(
+    context_window: int,
+    settings: CompactionSettings,
+    *,
+    fixed_tokens: int,
+    post_compaction_tokens: int = 0,
+    repo_map_tokens: int = 0,
+) -> int:
+    if settings.target_ratio is None:
+        return settings.keep_recent_tokens
+    window = resolve_effective_context_window(context_window, settings)
+    growth = max(0, input_safety_limit(context_window, settings) - prefetch_threshold(context_window, settings))
+    summary = settings.summary_max_tokens * 3 // 2
+    reserved_post = max(0, post_compaction_tokens) + max(0, repo_map_tokens)
+    available = int(window * settings.target_ratio) - fixed_tokens - reserved_post - summary - growth
+    return min(settings.keep_recent_tokens, max(0, available))
 
 
 @dataclass(slots=True)
@@ -135,8 +152,8 @@ class CompactionPreparation:
     turn_prefix_messages: list[LLMMessage]
     is_split_turn: bool
     previous_summary: str | None
-    file_ops: FileOperations
     tokens_before: int
+    domain_state: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,93 +163,6 @@ class CompactionResult:
     tokens_before: int
     details: dict[str, Any]
     usage: Usage | None = None
-
-
-def extract_file_ops_from_messages(
-    messages: Sequence[LLMMessage],
-    *,
-    seed: FileOperations | None = None,
-) -> FileOperations:
-    """Cumulatively extract read and modified file paths from tool calls and tool results."""
-    ops = FileOperations(
-        read_files=set(seed.read_files) if seed else set(),
-        modified_files=set(seed.modified_files) if seed else set(),
-    )
-    for msg in messages:
-        if isinstance(msg, AssistantMessage):
-            for tc in msg.tool_calls:
-                path = tc.arguments.get("path")
-                if not isinstance(path, str) or not path.strip():
-                    continue
-                if tc.name == "read":
-                    ops.read_files.add(path.strip())
-                elif tc.name in ("write", "edit"):
-                    ops.modified_files.add(path.strip())
-        elif isinstance(msg, ToolResultMessage):
-            path = msg.details.get("path")
-            op = msg.details.get("op")
-            if isinstance(path, str) and path.strip():
-                if op == "read":
-                    ops.read_files.add(path.strip())
-                elif op in ("write", "edit"):
-                    ops.modified_files.add(path.strip())
-    return ops
-
-
-@dataclass(frozen=True, slots=True)
-class WorkingMemoryValidation:
-    missing_sections: tuple[str, ...]
-    missing_modified_files: tuple[str, ...]
-    repaired: bool
-
-
-REQUIRED_WORKING_MEMORY_SECTIONS = (
-    "## Goal",
-    "## Progress",
-    "## Next Steps",
-)
-
-
-def validate_and_repair_summary(
-    summary: str,
-    file_ops: FileOperations,
-) -> tuple[str, WorkingMemoryValidation]:
-    """
-    Verify that a compaction summary preserves required working-memory sections and
-    every modified file path. Deterministically repairs missing file anchors if needed.
-    """
-    missing_sections = tuple(sec for sec in REQUIRED_WORKING_MEMORY_SECTIONS if sec not in summary)
-    missing_modified = tuple(path for path in file_ops.sorted_modified() if path not in summary)
-
-    repaired_summary = summary.strip()
-    repaired = False
-
-    file_section = format_file_ops_section(file_ops)
-    if file_section and "<modified-files>" not in repaired_summary and "<read-files>" not in repaired_summary:
-        repaired_summary = f"{repaired_summary}\n\n{file_section}".strip()
-        repaired = bool(missing_modified)
-    elif missing_modified:
-        anchor_block = "<preserved-modified-files>\n" + "\n".join(missing_modified) + "\n</preserved-modified-files>"
-        repaired_summary = f"{repaired_summary}\n\n{anchor_block}".strip()
-        repaired = True
-
-    validation = WorkingMemoryValidation(
-        missing_sections=missing_sections,
-        missing_modified_files=missing_modified,
-        repaired=repaired,
-    )
-    return repaired_summary, validation
-
-
-def format_file_ops_section(file_ops: FileOperations) -> str:
-    sections: list[str] = []
-    read_only = file_ops.sorted_read_only()
-    modified = file_ops.sorted_modified()
-    if read_only:
-        sections.append("<read-files>\n" + "\n".join(read_only) + "\n</read-files>")
-    if modified:
-        sections.append("<modified-files>\n" + "\n".join(modified) + "\n</modified-files>")
-    return "\n\n".join(sections)
 
 
 def serialize_conversation(messages: Sequence[LLMMessage], *, max_tool_chars: int = 2_000) -> str:
@@ -272,7 +202,7 @@ def _is_valid_cut_point(entry: SessionEntry) -> bool:
 
 def _entry_to_message(entry: SessionEntry) -> LLMMessage | None:
     if isinstance(entry, MessageEntry):
-        return entry.message
+        return entry.visible_message
     if isinstance(entry, BranchSummaryEntry):
         return UserMessage(content=f"<branch_summary>\n{entry.summary}\n</branch_summary>")
     return None
@@ -291,7 +221,7 @@ def should_compact(
     threshold = compute_compaction_threshold(model.context_window, settings)
     if threshold <= 0:
         return False
-    tokens = estimate_branch_context_tokens(branch, system_blocks=system_blocks, tools=tools)
+    tokens = estimate_branch_context_tokens(branch, system_blocks=system_blocks, tools=tools, guard=settings.guard_window)
     return tokens > threshold
 
 
@@ -301,13 +231,16 @@ def prepare_compaction(
     *,
     system_blocks: Sequence[SystemBlock] = (),
     tools: Sequence[ToolSchema] = (),
+    policy: SummaryPolicy | None = None,
 ) -> CompactionPreparation | None:
     """
-    Determine cut point, split-turn status, messages to summarize, and cumulative file ops.
+    Determine cut point, split-turn status, messages to summarize, and domain state via `policy`.
     Returns None if there is not enough history to compact.
     """
     if not branch:
         return None
+
+    active_policy = policy or DEFAULT_SUMMARY_POLICY
 
     prev_comp_idx = -1
     for idx, entry in enumerate(branch):
@@ -315,19 +248,14 @@ def prepare_compaction(
             prev_comp_idx = idx
 
     previous_summary: str | None = None
-    seed_ops = FileOperations()
+    previous_details: dict[str, Any] | None = None
     active_entries: list[SessionEntry] = []
 
     if prev_comp_idx >= 0:
         prev_comp = branch[prev_comp_idx]
         assert isinstance(prev_comp, CompactionEntry)
         previous_summary = prev_comp.summary
-        read_list = prev_comp.details.get("read_files")
-        mod_list = prev_comp.details.get("modified_files")
-        if isinstance(read_list, list):
-            seed_ops.read_files.update(str(p) for p in read_list)
-        if isinstance(mod_list, list):
-            seed_ops.modified_files.update(str(p) for p in mod_list)
+        previous_details = dict(prev_comp.details)
 
         first_kept_idx = next(
             (i for i, e in enumerate(branch[:prev_comp_idx]) if e.id == prev_comp.first_kept_entry_id),
@@ -351,7 +279,6 @@ def prepare_compaction(
         entry = msg_entries[idx]
         accumulated += estimate_entry_tokens(entry)
         if accumulated >= settings.keep_recent_tokens:
-            # Find nearest valid cut point at or after idx (prefer idx itself if valid)
             candidate = idx
             while candidate < len(msg_entries) and not _is_valid_cut_point(msg_entries[candidate]):
                 candidate += 1
@@ -403,11 +330,11 @@ def prepare_compaction(
     if not messages_to_summarize and not turn_prefix_messages:
         return None
 
-    file_ops = extract_file_ops_from_messages(
+    domain_state = active_policy.extract_state(
         [*messages_to_summarize, *turn_prefix_messages],
-        seed=seed_ops,
+        previous_details=previous_details,
     )
-    tokens_before = estimate_branch_context_tokens(branch, system_blocks=system_blocks, tools=tools)
+    tokens_before = estimate_branch_context_tokens(branch, system_blocks=system_blocks, tools=tools, guard=settings.guard_window)
 
     return CompactionPreparation(
         first_kept_entry_id=cut_entry.id,
@@ -415,52 +342,50 @@ def prepare_compaction(
         turn_prefix_messages=turn_prefix_messages,
         is_split_turn=is_split_turn,
         previous_summary=previous_summary,
-        file_ops=file_ops,
         tokens_before=tokens_before,
-    )
-
-
-def _combine_usage(first: Usage | None, second: Usage | None) -> Usage | None:
-    if first is None:
-        return second
-    if second is None:
-        return first
-    return Usage(
-        input_tokens=first.input_tokens + second.input_tokens,
-        output_tokens=first.output_tokens + second.output_tokens,
-        cache_read_tokens=first.cache_read_tokens + second.cache_read_tokens,
-        cache_write_tokens=first.cache_write_tokens + second.cache_write_tokens,
-        reasoning_tokens=first.reasoning_tokens + second.reasoning_tokens,
-        cost=CostBreakdown(
-            input=first.cost.input + second.cost.input,
-            output=first.cost.output + second.cost.output,
-            cache_read=first.cost.cache_read + second.cost.cache_read,
-            cache_write=first.cost.cache_write + second.cost.cache_write,
-        ),
+        domain_state=domain_state,
     )
 
 
 async def _call_summarizer(
     prompt: str,
     *,
+    system_prompt: str,
     model: ModelSpec,
     registry: ProviderRegistry,
     api_key: str | None,
     max_output_tokens: int,
+    settings: CompactionSettings,
     cancel_event: asyncio.Event | None,
-) -> tuple[str, Usage]:
+    on_usage: Callable[[Usage], None] | None,
+) -> tuple[str, Usage, StopReason]:
     request = LLMRequest(
         model=model,
-        system_blocks=[SystemBlock(text=SUMMARIZATION_SYSTEM_PROMPT)],
+        system_blocks=[SystemBlock(text=system_prompt)],
         messages=[UserMessage(content=prompt)],
         cache_retention="none",
-        max_output_tokens=min(max_output_tokens, model.max_output_tokens),
+        max_output_tokens=max(1, min(max_output_tokens, model.max_output_tokens)),
     )
+    window = resolve_effective_context_window(model.context_window, settings)
+    if settings.guard_window and window > 0:
+        size = estimate_context_tokens(request.messages, system_blocks=request.system_blocks)
+        if size + (request.max_output_tokens or 0) > window - window // 50:
+            raise ContextWindowError("Summary exceeds the model window. Use a larger summary model or a smaller history segment.")
     stream = registry.stream(request, api_key=api_key, cancel_event=cancel_event)
-    msg = await stream.result()
+    try:
+        msg = await stream.result()
+    except asyncio.CancelledError:
+        if on_usage is not None and stream.done:
+            on_usage((await stream.result()).usage)
+        await stream.aclose()
+        raise
+    if on_usage is not None:
+        on_usage(msg.usage)
     if msg.stop_reason in ("error", "aborted"):
         raise RuntimeError(msg.error_message or f"Summarization failed ({msg.stop_reason})")
-    return msg.text.strip(), msg.usage
+    if not msg.text.strip():
+        raise RuntimeError("Summarization returned an empty result")
+    return msg.text.strip(), msg.usage, msg.stop_reason
 
 
 async def run_compaction(
@@ -472,12 +397,15 @@ async def run_compaction(
     settings: CompactionSettings | None = None,
     custom_instructions: str | None = None,
     cancel_event: asyncio.Event | None = None,
+    on_usage: Callable[[Usage], None] | None = None,
+    policy: SummaryPolicy | None = None,
 ) -> CompactionResult:
-    """Execute LLM summarization for a CompactionPreparation and append deterministic file lists."""
+    """Execute LLM summarization for a CompactionPreparation using the active SummaryPolicy."""
     cfg = settings or CompactionSettings()
-    extra = f"\n\nAdditional focus instructions from user:\n{custom_instructions}" if custom_instructions else ""
+    active_policy = policy or DEFAULT_SUMMARY_POLICY
 
-    summary_usage: Usage | None = None
+    usages: list[Usage] = []
+    stop_reasons: list[StopReason] = []
     history_summary = preparation.previous_summary or ""
 
     if preparation.messages_to_summarize:
@@ -485,49 +413,52 @@ async def run_compaction(
             preparation.messages_to_summarize,
             max_tool_chars=cfg.tool_serialize_max_chars,
         )
-        if preparation.previous_summary:
-            prompt = (
-                f"Update the previous summary with the new conversation segment below.\n\n"
-                f"<previous_summary>\n{preparation.previous_summary}\n</previous_summary>\n\n"
-                f"<new_messages>\n{transcript}\n</new_messages>\n\n"
-                f"{SUMMARY_TEMPLATE_INSTRUCTIONS}{extra}"
-            )
-        else:
-            prompt = (
-                f"Summarize the following coding agent conversation.\n\n"
-                f"<conversation>\n{transcript}\n</conversation>\n\n"
-                f"{SUMMARY_TEMPLATE_INSTRUCTIONS}{extra}"
-            )
-        history_summary, u1 = await _call_summarizer(
+        prompt = active_policy.build_history_prompt(
+            transcript,
+            previous_summary=preparation.previous_summary,
+            state=preparation.domain_state,
+            custom_instructions=custom_instructions,
+        )
+        history_summary, history_usage, history_stop = await _call_summarizer(
             prompt,
+            system_prompt=active_policy.system_prompt,
             model=model,
             registry=registry,
             api_key=api_key,
             max_output_tokens=cfg.summary_max_tokens,
+            settings=cfg,
             cancel_event=cancel_event,
+            on_usage=on_usage,
         )
-        summary_usage = _combine_usage(summary_usage, u1)
+        usages.append(history_usage)
+        stop_reasons.append(history_stop)
 
     if preparation.is_split_turn and preparation.turn_prefix_messages:
         prefix_transcript = serialize_conversation(
             preparation.turn_prefix_messages,
             max_tool_chars=cfg.tool_serialize_max_chars,
         )
-        prefix_prompt = (
-            "Summarize the early portion of the current in-progress turn below so the agent can seamlessly "
-            "continue from the kept recent messages of the same turn. Focus on the original user request, "
-            "intermediate tool findings, and what remains to be done.\n\n"
-            f"<turn_prefix>\n{prefix_transcript}\n</turn_prefix>{extra}"
+        prefix_limit = max(1, min(model.max_output_tokens, cfg.summary_max_tokens // 2))
+        target = max(1, prefix_limit * 2 // 3)
+        prefix_prompt = active_policy.build_turn_prefix_prompt(
+            prefix_transcript,
+            target_tokens=target,
+            state=preparation.domain_state,
+            custom_instructions=custom_instructions,
         )
-        turn_prefix_summary, u2 = await _call_summarizer(
+        turn_prefix_summary, prefix_usage, prefix_stop = await _call_summarizer(
             prefix_prompt,
+            system_prompt=active_policy.system_prompt,
             model=model,
             registry=registry,
             api_key=api_key,
-            max_output_tokens=cfg.summary_max_tokens // 2,
+            max_output_tokens=prefix_limit,
+            settings=cfg,
             cancel_event=cancel_event,
+            on_usage=on_usage,
         )
-        summary_usage = _combine_usage(summary_usage, u2)
+        usages.append(prefix_usage)
+        stop_reasons.append(prefix_stop)
         if history_summary:
             final_summary = (
                 f"{history_summary}\n\n---\n\n### Current Turn Prefix Context\n{turn_prefix_summary}"
@@ -537,20 +468,45 @@ async def run_compaction(
     else:
         final_summary = history_summary
 
-    final_summary, validation = validate_and_repair_summary(final_summary, preparation.file_ops)
+    final_summary, policy_details = active_policy.finalize_summary(final_summary, preparation.domain_state)
 
     return CompactionResult(
         summary=final_summary,
         first_kept_entry_id=preparation.first_kept_entry_id,
         tokens_before=preparation.tokens_before,
         details={
-            **preparation.file_ops.to_details(),
+            "summary_policy": active_policy.name,
+            **policy_details,
             "is_split_turn": preparation.is_split_turn,
-            "validation": {
-                "missing_sections": list(validation.missing_sections),
-                "missing_modified_files": list(validation.missing_modified_files),
-                "repaired": validation.repaired,
-            },
+            "summary_prompt_tokens": [usage.prompt_tokens for usage in usages],
+            "summary_output_tokens": [usage.output_tokens for usage in usages],
+            "summary_stop_reasons": stop_reasons,
+            "summary_truncated": "length" in stop_reasons,
         },
-        usage=summary_usage,
+        usage=Usage.combine(usages) if usages else None,
     )
+
+
+__all__ = [
+    "DEFAULT_SUMMARY_POLICY",
+    "REQUIRED_WORKING_MEMORY_SECTIONS",
+    "SUMMARIZATION_SYSTEM_PROMPT",
+    "SUMMARY_TEMPLATE_INSTRUCTIONS",
+    "CompactionPreparation",
+    "CompactionResult",
+    "CompactionSettings",
+    "ContextWindowError",
+    "DefaultSummaryPolicy",
+    "SummaryPolicy",
+    "compute_compaction_threshold",
+    "default_compaction_ratio",
+    "input_safety_limit",
+    "output_reserve",
+    "prefetch_threshold",
+    "prepare_compaction",
+    "recent_budget",
+    "resolve_effective_context_window",
+    "run_compaction",
+    "serialize_conversation",
+    "should_compact",
+]

@@ -5,6 +5,7 @@ from .entries import (
     CollapsedRef,
     CompactionEntry,
     EpochCollapseEntry,
+    ExtensionEntry,
     MessageEntry,
     ModelChangeEntry,
     SessionEntry,
@@ -12,15 +13,17 @@ from .entries import (
     entry_from_dict,
     new_entry_id,
 )
-from .store import SessionManager, SessionTreeNode
+from .store import ActiveBranchView, SessionManager, SessionTreeNode
 
 __all__ = [
     "SESSION_SCHEMA_VERSION",
+    "ActiveBranchView",
     "BranchSummaryEntry",
     "BranchSummaryPreparation",
     "CollapsedRef",
     "CompactionEntry",
     "EpochCollapseEntry",
+    "ExtensionEntry",
     "MessageEntry",
     "ModelChangeEntry",
     "SessionEntry",

@@ -22,11 +22,16 @@ SpanKind = Literal[
     "session",
     "turn",
     "llm_call",
+    "context_compaction",
+    "context_prefetch",
+    "tool_output_guard",
     "retry_attempt",
     "hook_decision",
     "tool_exec",
     "subagent",
     "budget",
+    "recovery",
+    "extension",
 ]
 
 SpanLayer = Literal["session", "model", "harness", "tool", "multi_agent"]
@@ -429,9 +434,11 @@ def analyze_trace(spans: Sequence[TraceSpan]) -> TraceSummary:
 
     llm_errors = sum(1 for s in llm_spans if s.status == "error")
     fallback_switches = sum(1 for s in retry_spans if s.attributes.get("switched_fallback") is True)
-    hook_blocks = sum(
-        1 for s in hook_spans if s.status == "blocked" or s.attributes.get("decision") in ("deny", "require_approval")
-    )
+    blocked_hooks = [
+        span for span in hook_spans
+        if span.status == "blocked" or span.attributes.get("decision") in ("deny", "require_approval")
+    ]
+    hook_blocks = len(blocked_hooks)
     hook_mutations = sum(1 for s in hook_spans if s.attributes.get("outcome") == "mutated")
     tool_errors = sum(
         1
@@ -457,8 +464,13 @@ def analyze_trace(spans: Sequence[TraceSpan]) -> TraceSummary:
             signals.add("model")
             reasons.append(f"LLM returned error stop_reason ({llm_errors}x): {err_sample[:120]}")
 
+    for failure in hook_spans:
+        if failure.status == "error":
+            signals.add("harness")
+            reasons.append(f"Hook '{failure.name}' failed during {failure.attributes.get('phase', 'unknown')}")
+
     if hook_blocks > 0:
-        blocked_names = sorted({s.name for s in hook_spans if s.status == "blocked"})
+        blocked_names = sorted({span.name for span in blocked_hooks})
         signals.add("harness")
         reasons.append(f"Harness hook blocked {hook_blocks} tool call(s) ({', '.join(blocked_names)})")
 

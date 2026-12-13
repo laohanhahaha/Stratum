@@ -113,7 +113,8 @@ def compute_prefix_fingerprint(request: LLMRequest, *, prefix_message_count: int
     canonical = {
         "system": [sb.text for sb in request.system_blocks],
         "tools": [
-            {"name": t.name, "description": t.description, "parameters": t.parameters}
+            {"name": t.name, "description": t.description, "parameters": t.parameters,
+             **({"kind": t.kind} if t.kind != "function" else {})}
             for t in request.tools
         ],
         "messages": [

@@ -14,6 +14,7 @@ from .base import truncate_output
 
 class BashTool:
     name = "bash"
+    side_effect = "external"
     description = (
         "Execute a non-interactive shell command inside the configured sandbox (workspace directory) "
         "and return exit code, stdout, and stderr. Do not pipe into interactive pagers like 'more' or 'less'; "

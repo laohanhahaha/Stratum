@@ -46,9 +46,10 @@ def _extract_entry_label_and_text(entry: SessionEntry) -> tuple[str, str] | None
 
 class SessionRecallTool:
     name = "session_recall"
+    side_effect = "read_only"
     description = (
         "Retrieve verbatim content from a prior session entry by `entry_id` "
-        "(e.g. a collapsed tool output) or search earlier/compacted session history by keyword `query`."
+        "(including truncated tool results) or search earlier/compacted session history by keyword `query`."
     )
     parameters: ClassVar[dict[str, Any]] = {
         "type": "object",

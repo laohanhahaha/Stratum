@@ -18,6 +18,7 @@ from .base import resolve_path, sha256_text
 
 class WriteTool:
     name = "write"
+    side_effect = "mutating"
     description = "Create or overwrite a UTF-8 file with full content. Automatically creates parent directories."
     parameters: ClassVar[dict[str, Any]] = {
         "type": "object",

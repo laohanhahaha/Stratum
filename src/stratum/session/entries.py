@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from stratum.ai.types import LLMMessage, Usage, llm_message_from_dict
+from stratum.ai.types import (
+    LLMMessage,
+    TextContent,
+    ToolResultMessage,
+    Usage,
+    llm_message_from_dict,
+)
 
 SESSION_SCHEMA_VERSION = 1
 
@@ -54,6 +60,13 @@ class MessageEntry:
     message: LLMMessage
     timestamp: str = field(default_factory=now_iso)
     type: Literal["message"] = "message"
+    tool_preview: str | None = None
+
+    @property
+    def visible_message(self) -> LLMMessage:
+        if self.tool_preview is not None and isinstance(self.message, ToolResultMessage):
+            return replace(self.message, content=(TextContent(self.tool_preview),), details={**self.message.details, "truncated": True})
+        return self.message
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +75,7 @@ class MessageEntry:
             "parent_id": self.parent_id,
             "timestamp": self.timestamp,
             "message": self.message.to_dict(),
+            **({"tool_preview": self.tool_preview} if self.tool_preview is not None else {}),
         }
 
 
@@ -193,12 +207,31 @@ class ModelChangeEntry:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ExtensionEntry:
+    """Branch-local plugin data excluded from model messages."""
+
+    id: str
+    parent_id: str | None
+    namespace: str
+    data: dict[str, Any]
+    timestamp: str = field(default_factory=now_iso)
+    type: Literal["extension"] = "extension"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type, "id": self.id, "parent_id": self.parent_id,
+            "namespace": self.namespace, "data": self.data, "timestamp": self.timestamp,
+        }
+
+
 SessionEntry = (
     MessageEntry
     | CompactionEntry
     | EpochCollapseEntry
     | BranchSummaryEntry
     | ModelChangeEntry
+    | ExtensionEntry
 )
 
 
@@ -209,12 +242,15 @@ def entry_from_dict(data: dict[str, Any]) -> SessionEntry:
     parent_str = str(parent_id) if parent_id is not None else None
     ts = str(data.get("timestamp", now_iso()))
 
+    if entry_type == "extension":
+        return ExtensionEntry(entry_id, parent_str, data["namespace"], data["data"], timestamp=ts)
     if entry_type == "message":
         return MessageEntry(
             id=entry_id,
             parent_id=parent_str,
             timestamp=ts,
             message=llm_message_from_dict(data["message"]),
+            tool_preview=data.get("tool_preview"),
         )
     if entry_type == "compaction":
         raw_usage = data.get("usage")

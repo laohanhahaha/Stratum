@@ -19,6 +19,7 @@ from .base import resolve_path, sha256_text, truncate_output
 
 class EditTool:
     name = "edit"
+    side_effect = "mutating"
     description = (
         "Replace an exact text snippet in an existing file. "
         "Fails if old_text is not found or matches multiple locations unless replace_all is true."

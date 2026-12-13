@@ -87,6 +87,7 @@ class RetryAttemptEvent:
 
 
 RetryObserver = Callable[[RetryAttemptEvent], None]
+FallbackGuard = Callable[[LLMRequest], bool]
 
 
 def stream_with_retry(
@@ -95,6 +96,7 @@ def stream_with_retry(
     *,
     retry_config: RetryConfig | None = None,
     fallback_models: Sequence[ModelSpec] = (),
+    fallback_guard: FallbackGuard | None = None,
     api_key: str | None = None,
     cancel_event: asyncio.Event | None = None,
     client: httpx.AsyncClient | None = None,
@@ -105,6 +107,7 @@ def stream_with_retry(
     Execute an LLM streaming request with bounded exponential backoff retries and optional
     fallback models. Buffers non-terminal events per attempt only until first failure/success
     boundary so retried failures never pollute caller streams with duplicate deltas.
+    A fallback guard may adjust a candidate's output limit or return False to skip it.
     """
     cfg = retry_config or RetryConfig()
     models_to_try = [request.model, *fallback_models]
@@ -112,10 +115,25 @@ def stream_with_retry(
 
     async def _run() -> None:
         last_message: AssistantMessage | None = None
+        last_model = request.model
 
-        for model_idx, model_spec in enumerate(models_to_try):
+        for model_spec in models_to_try:
             current_req = replace(request, model=model_spec)
-            next_model = models_to_try[model_idx + 1] if model_idx + 1 < len(models_to_try) else None
+            if last_message is not None:
+                if fallback_guard is not None and not fallback_guard(current_req):
+                    continue
+                if on_retry is not None:
+                    on_retry(
+                        RetryAttemptEvent(
+                            attempt=cfg.max_retries + 1,
+                            model_key=last_model.key,
+                            error_message=last_message.error_message or "",
+                            retryable=True,
+                            switched_fallback=True,
+                            next_model_key=model_spec.key,
+                        )
+                    )
+            last_model = model_spec
             for attempt in range(cfg.max_retries + 1):
                 if cancel_event is not None and cancel_event.is_set():
                     out_stream.finish(
@@ -137,9 +155,13 @@ def stream_with_retry(
                     client=client,
                 )
                 buffered: list[AssistantStreamEvent] = []
-                async for ev in inner:
-                    if not isinstance(ev, (DoneEvent, ErrorEvent)):
-                        buffered.append(ev)
+                try:
+                    async for ev in inner:
+                        if not isinstance(ev, (DoneEvent, ErrorEvent)):
+                            buffered.append(ev)
+                except asyncio.CancelledError:
+                    await inner.aclose()
+                    raise
 
                 msg = await inner.result()
                 last_message = msg
@@ -169,22 +191,10 @@ def stream_with_retry(
                 if not retryable:
                     out_stream.finish(msg)
                     return
-                if next_model is not None and on_retry is not None:
-                    on_retry(
-                        RetryAttemptEvent(
-                            attempt=attempt + 1,
-                            model_key=model_spec.key,
-                            error_message=msg.error_message or "",
-                            retryable=True,
-                            delay_sec=0.0,
-                            switched_fallback=True,
-                            next_model_key=next_model.key,
-                        )
-                    )
                 break  # move to next fallback model if available
 
         assert last_message is not None
         out_stream.finish(last_message)
 
-    asyncio.get_running_loop().create_task(_run())
+    out_stream.start(_run())
     return out_stream

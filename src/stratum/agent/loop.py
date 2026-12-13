@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
+from dataclasses import replace
+from itertools import count
 from typing import Any
 
 from stratum.ai.retry import RetryAttemptEvent, stream_with_retry
@@ -15,6 +17,7 @@ from stratum.ai.types import (
     AssistantMessage,
     LLMMessage,
     LLMRequest,
+    TextContent,
     TextDeltaEvent,
     ThinkingDeltaEvent,
     ToolCallContent,
@@ -30,16 +33,16 @@ from .types import (
     AgentEventSink,
     AgentLoopConfig,
     AgentStartEvent,
-    AgentTool,
     AgentToolResult,
     AssistantStreamForwardEvent,
     BudgetExceededEvent,
     MessageEndEvent,
+    PreparedTurn,
     ToolExecutionEndEvent,
     ToolExecutionStartEvent,
+    ToolRoute,
     TurnEndEvent,
     TurnStartEvent,
-    tool_to_schema,
 )
 
 
@@ -54,7 +57,7 @@ def _default_build_request(messages: list[LLMMessage], config: AgentLoopConfig) 
         model=config.model,
         system_blocks=list(config.system_blocks),
         messages=list(messages),
-        tools=[tool_to_schema(t) for t in config.tools],
+        tools=config.tool_schemas(),
         cache_key=config.cache_key,
         cache_retention=config.cache_retention,
         thinking_level=config.thinking_level,
@@ -69,13 +72,13 @@ def _tool_result_text(result: AgentToolResult) -> str:
 
 async def _execute_single_tool(
     assistant_message: AssistantMessage,
-    tool_call: ToolCallContent,
-    tools_by_name: dict[str, AgentTool],
+    route: ToolRoute,
     config: AgentLoopConfig,
     emit: AgentEventSink,
     cancel_event: asyncio.Event | None,
 ) -> ToolResultMessage:
     trace = config.trace
+    tool_call = route.call
     tool_cm = (
         trace.span(
             "tool_exec",
@@ -88,6 +91,13 @@ async def _execute_single_tool(
     )
     with tool_cm as tool_span:
         await _maybe_await(emit(ToolExecutionStartEvent(tool_call=tool_call)))
+
+        if route.error is not None:
+            result = AgentToolResult.text(route.error, is_error=True, details={"blocked": True, "routing_error": True})
+            if tool_span is not None:
+                tool_span.mark_error(route.error, status="blocked")
+            await _maybe_await(emit(ToolExecutionEndEvent(tool_call=tool_call, result=result)))
+            return ToolResultMessage(tool_call.id, tool_call.name, result.content, is_error=True, details=result.details)
 
         if config.before_tool_call is not None:
             decision = await _maybe_await(config.before_tool_call(assistant_message, tool_call))
@@ -121,15 +131,19 @@ async def _execute_single_tool(
                     details=blocked_res.details,
                 )
 
-        tool = tools_by_name.get(tool_call.name)
+        tool = route.tool
         if tool is None:
             result = AgentToolResult.text(f"Unknown tool: {tool_call.name}", is_error=True)
         else:
             try:
-                result = await tool.execute(tool_call.arguments, cancel_event=cancel_event)
+                if route.authorized is not None and not route.authorized():
+                    result = AgentToolResult.text("Capability revoked.", is_error=True, details={"blocked": True})
+                else:
+                    result = await tool.execute(tool_call.arguments, cancel_event=cancel_event)
             except Exception as exc:
                 result = AgentToolResult.text(f"Tool '{tool_call.name}' failed: {exc}", is_error=True)
 
+        execution_result = result
         if config.after_tool_call is not None:
             override = await _maybe_await(config.after_tool_call(assistant_message, tool_call, result))
             if override is not None:
@@ -140,13 +154,14 @@ async def _execute_single_tool(
                 )
 
         if tool_span is not None:
-            span_attrs: dict[str, Any] = {"is_error": result.is_error, "blocked": False}
-            for key in ("exit_code", "sandbox", "truncated", "diagnostics_checked"):
+            tool_outcome = execution_result if "hook_error" in result.details else result
+            span_attrs: dict[str, Any] = {"is_error": tool_outcome.is_error, "blocked": bool(result.details.get("blocked"))}
+            for key in ("exit_code", "sandbox", "truncated", "diagnostics_checked", "hook_error", "loaded_tools"):
                 if key in result.details:
                     span_attrs[key] = result.details[key]
             tool_span.update_attributes(span_attrs)
-            if result.is_error:
-                tool_span.mark_error(_tool_result_text(result)[:240])
+            if tool_outcome.is_error:
+                tool_span.mark_error(_tool_result_text(tool_outcome)[:240])
 
         await _maybe_await(emit(ToolExecutionEndEvent(tool_call=tool_call, result=result)))
         return ToolResultMessage(
@@ -169,7 +184,7 @@ async def run_agent_loop(
     """Execute multi-turn LLM + tool loop and return all newly created messages."""
     new_messages: list[LLMMessage] = list(prompts)
     context_messages: list[LLMMessage] = [*history, *prompts]
-    tools_by_name = {t.name: t for t in config.tools}
+    tools_by_name = config.tool_executors()
 
     await _maybe_await(emit(AgentStartEvent()))
     for prompt in prompts:
@@ -177,8 +192,8 @@ async def run_agent_loop(
             await _maybe_await(config.on_message_complete(prompt))
         await _maybe_await(emit(MessageEndEvent(message=prompt)))
 
-    budget_cfg = config.budget or BudgetConfig(max_turns=config.max_turns)
-    budget_tracker = BudgetTracker(budget_cfg)
+    budget_cfg = (config.budget or BudgetConfig()).with_default_turn_limit(config.max_turns)
+    budget_tracker = config.budget_tracker or BudgetTracker(budget_cfg)
     trace = config.trace
     root_cm = (
         trace.span(
@@ -191,23 +206,36 @@ async def run_agent_loop(
         else nullcontext(None)
     )
 
+    async def budget_reached() -> bool:
+        check = budget_tracker.check()
+        if not check.exceeded or check.reason is None:
+            return False
+        budget_tracker.stop_reason = check.reason
+        if trace is not None:
+            trace.record_event(
+                "budget",
+                "harness",
+                check.reason,
+                status="budget_exceeded",
+                attributes={"reason": check.reason, "detail": check.detail},
+            )
+        await _maybe_await(emit(BudgetExceededEvent(reason=check.reason, detail=check.detail)))
+        return True
+
     with root_cm:
-        for turn_index in range(budget_cfg.max_turns):
+        for turn_index in count():
             if cancel_event is not None and cancel_event.is_set():
                 break
 
-            pre_check = budget_tracker.check()
-            if pre_check.exceeded and pre_check.reason is not None:
-                if trace is not None:
-                    trace.record_event(
-                        "budget",
-                        "harness",
-                        pre_check.reason,
-                        status="budget_exceeded",
-                        attributes={"reason": pre_check.reason, "detail": pre_check.detail},
-                    )
-                await _maybe_await(emit(BudgetExceededEvent(reason=pre_check.reason, detail=pre_check.detail)))
+            if await budget_reached():
                 break
+
+            if turn_index and config.take_steering and (instruction := config.take_steering()) is not None:
+                if config.on_message_complete is not None:
+                    await _maybe_await(config.on_message_complete(instruction))
+                new_messages.append(instruction)
+                context_messages.append(instruction)
+                await _maybe_await(emit(MessageEndEvent(message=instruction)))
 
             turn_cm = (
                 trace.span("turn", "session", f"turn_{turn_index}", attributes={"turn_index": turn_index})
@@ -219,11 +247,19 @@ async def run_agent_loop(
 
                 if config.prepare_next_turn is not None:
                     updated_ctx = await _maybe_await(config.prepare_next_turn(context_messages, config))
+                    if isinstance(updated_ctx, PreparedTurn):
+                        budget_tracker.record_usage(updated_ctx.usage)
+                        if await budget_reached():
+                            break
+                        updated_ctx = updated_ctx.messages
                     if updated_ctx is not None:
                         context_messages = list(updated_ctx)
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
 
                 if config.build_request is not None:
                     request = await _maybe_await(config.build_request(context_messages, config))
+                    config.validate_tool_schemas(request.tools)
                 else:
                     request = _default_build_request(context_messages, config)
 
@@ -266,6 +302,7 @@ async def run_agent_loop(
                             request,
                             retry_config=config.retry_config,
                             fallback_models=config.fallback_models,
+                            fallback_guard=config.fallback_guard,
                             api_key=config.api_key,
                             cancel_event=cancel_event,
                             on_retry=_on_retry if trace is not None else None,
@@ -276,13 +313,17 @@ async def run_agent_loop(
                             api_key=config.api_key,
                             cancel_event=cancel_event,
                         )
-                    async for ev in stream:
-                        if ttft_ms is None and isinstance(
-                            ev,
-                            (TextDeltaEvent, ThinkingDeltaEvent, ToolCallStartEvent, ToolCallDeltaEvent),
-                        ):
-                            ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
-                        await _maybe_await(emit(AssistantStreamForwardEvent(event=ev)))
+                    try:
+                        async for ev in stream:
+                            if ttft_ms is None and isinstance(
+                                ev,
+                                (TextDeltaEvent, ThinkingDeltaEvent, ToolCallStartEvent, ToolCallDeltaEvent),
+                            ):
+                                ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
+                            await _maybe_await(emit(AssistantStreamForwardEvent(event=ev)))
+                    except asyncio.CancelledError:
+                        await stream.aclose()
+                        raise
 
                     assistant_msg = await stream.result()
                     if llm_span is not None:
@@ -295,6 +336,7 @@ async def run_agent_loop(
                                 "stop_reason": assistant_msg.stop_reason,
                                 "ttft_ms": ttft_ms,
                                 "input_tokens": u.input_tokens,
+                                "prompt_tokens": u.prompt_tokens,
                                 "output_tokens": u.output_tokens,
                                 "cache_read_tokens": u.cache_read_tokens,
                                 "reasoning_tokens": u.reasoning_tokens,
@@ -309,6 +351,19 @@ async def run_agent_loop(
                         elif assistant_msg.stop_reason == "aborted":
                             llm_span.status = "cancelled"
 
+                routes: list[ToolRoute] = []
+                for call in assistant_msg.tool_calls:
+                    routed = config.tool_router.route(call, request.messages, tools_by_name) if config.tool_router else None
+                    routes.append(routed or ToolRoute(call, tools_by_name.get(call.name)))
+                if config.tool_router and routes:
+                    routed_calls = iter(routes)
+                    blocks = list(assistant_msg.content)
+                    for index, block in enumerate(blocks):
+                        if isinstance(block, ToolCallContent):
+                            target = next(routed_calls).call.name
+                            if target != block.name:
+                                blocks[index] = replace(block, resolved_name=target)
+                    assistant_msg = replace(assistant_msg, content=tuple(blocks))
                 context_messages.append(assistant_msg)
                 new_messages.append(assistant_msg)
 
@@ -320,30 +375,31 @@ async def run_agent_loop(
                     await _maybe_await(
                         emit(TurnEndEvent(turn_index=turn_index, assistant_message=assistant_msg, tool_results=()))
                     )
+                    if assistant_msg.stop_reason == "stop" and config.has_steering and config.has_steering():
+                        budget_tracker.record_turn(assistant_msg, ())
+                        continue
                     break
 
                 tool_calls = assistant_msg.tool_calls
-                if config.tool_execution_mode == "parallel" and len(tool_calls) > 1:
-                    tasks = [
-                        _execute_single_tool(assistant_msg, tc, tools_by_name, config, emit, cancel_event)
-                        for tc in tool_calls
-                    ]
-                    # gather preserves assistant source order even when tools complete out of order
-                    tool_results = list(await asyncio.gather(*tasks))
-                else:
-                    tool_results = []
-                    for tc in tool_calls:
-                        res_msg = await _execute_single_tool(
-                            assistant_msg, tc, tools_by_name, config, emit, cancel_event
-                        )
-                        tool_results.append(res_msg)
-
-                for tr in tool_results:
-                    context_messages.append(tr)
-                    new_messages.append(tr)
-                    if config.on_message_complete is not None:
-                        await _maybe_await(config.on_message_complete(tr))
-                    await _maybe_await(emit(MessageEndEvent(message=tr)))
+                outcomes: dict[int, ToolResultMessage] = {}
+                try:
+                    await _execute_tool_batch(assistant_msg, routes, config, emit, cancel_event, outcomes)
+                finally:
+                    tool_results: list[ToolResultMessage] = []
+                    for index, call in enumerate(tool_calls):
+                        result = outcomes.get(index)
+                        if result is None:
+                            result = ToolResultMessage(
+                                call.id, call.name,
+                                (TextContent("Tool request interrupted. Check the current state before retrying."),),
+                                is_error=True, details={"cancelled": True},
+                            )
+                        tool_results.append(result)
+                        context_messages.append(result)
+                        new_messages.append(result)
+                        if config.on_message_complete is not None:
+                            await _maybe_await(config.on_message_complete(result))
+                        await _maybe_await(emit(MessageEndEvent(message=result)))
 
                 await _maybe_await(
                     emit(
@@ -356,17 +412,7 @@ async def run_agent_loop(
                 )
 
                 budget_tracker.record_turn(assistant_msg, tool_results)
-                post_check = budget_tracker.check()
-                if post_check.exceeded and post_check.reason is not None:
-                    if trace is not None:
-                        trace.record_event(
-                            "budget",
-                            "harness",
-                            post_check.reason,
-                            status="budget_exceeded",
-                            attributes={"reason": post_check.reason, "detail": post_check.detail},
-                        )
-                    await _maybe_await(emit(BudgetExceededEvent(reason=post_check.reason, detail=post_check.detail)))
+                if await budget_reached():
                     break
 
     await _maybe_await(emit(AgentEndEvent(messages=tuple(new_messages))))
@@ -379,19 +425,58 @@ def agent_loop(
     config: AgentLoopConfig,
     *,
     cancel_event: asyncio.Event | None = None,
+    on_finish: Callable[[bool], Awaitable[None]] | None = None,
 ) -> EventStream[AgentEvent, list[LLMMessage]]:
     """Launch run_agent_loop as a push-based EventStream."""
     stream: EventStream[AgentEvent, list[LLMMessage]] = EventStream()
 
     async def _runner() -> None:
-        produced = await run_agent_loop(
-            prompts=prompts,
-            history=history,
-            config=config,
-            emit=stream.push,
-            cancel_event=cancel_event,
-        )
-        stream.end(produced)
+        completed = False
+        try:
+            try:
+                produced = await run_agent_loop(
+                    prompts=prompts,
+                    history=history,
+                    config=config,
+                    emit=stream.push,
+                    cancel_event=cancel_event,
+                )
+                last = produced[-1] if produced else None
+                completed = isinstance(last, AssistantMessage) and last.stop_reason == "stop" and not last.tool_calls
+            finally:
+                if on_finish is not None:
+                    await on_finish(completed)
+        except (Exception, asyncio.CancelledError) as exc:
+            stream.fail(exc)
+        else:
+            stream.end(produced)
 
-    asyncio.get_running_loop().create_task(_runner())
+    stream.start(_runner())
     return stream
+
+
+async def _execute_tool_batch(
+    assistant: AssistantMessage,
+    routes: list[ToolRoute],
+    config: AgentLoopConfig,
+    emit: AgentEventSink,
+    cancel_event: asyncio.Event | None,
+    outcomes: dict[int, ToolResultMessage],
+) -> None:
+    async def execute(index: int, call: ToolCallContent) -> None:
+        if cancel_event is None or not cancel_event.is_set():
+            result = await _execute_single_tool(assistant, routes[index], config, emit, cancel_event)
+            if result.tool_name != call.name:
+                result = replace(result, tool_name=call.name, details={**result.details, "resolved_name": result.tool_name})
+            outcomes[index] = result
+            if len(calls) > 1 and config.stage_tool_result:
+                config.stage_tool_result(outcomes[index])
+
+    calls = assistant.tool_calls
+    if config.tool_execution_mode == "parallel" and len(calls) > 1:
+        async with asyncio.TaskGroup() as group:
+            for index, call in enumerate(calls):
+                group.create_task(execute(index, call))
+    else:
+        for index, call in enumerate(calls):
+            await execute(index, call)

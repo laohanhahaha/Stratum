@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from evals.legacy_masking import MaskingPolicy, plan_epoch_collapse
 
 from stratum.agent import AgentSession
 from stratum.ai import (
@@ -19,10 +20,8 @@ from stratum.ai import (
     UserMessage,
 )
 from stratum.context import (
-    MaskingPolicy,
     PrefixLayoutConfig,
     compute_prefix_fingerprint,
-    plan_epoch_collapse,
 )
 from stratum.session import SessionManager
 from stratum.skills import SkillRegistry
@@ -143,7 +142,6 @@ async def test_progressive_skill_l1_l2_l3_preserves_prefix_and_blocks_escape(tmp
         tools=create_default_tools(tmp_path, include_semantic=False, skill_registry=reg),
         registry=provider_reg,
         skill_registry=reg,
-        masking_policy=MaskingPolicy(epoch_reclaim_threshold_tokens=50_000),
         prefix_config=PrefixLayoutConfig(cache_aware=True, cache_retention="short"),
     )
 

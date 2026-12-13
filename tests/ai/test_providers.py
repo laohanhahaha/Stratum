@@ -58,6 +58,20 @@ def _sample_tool() -> ToolSchema:
     )
 
 
+def test_deepseek_capped_summary_uses_native_limit_without_spending_it_on_reasoning() -> None:
+    request = LLMRequest(model=resolve_model("deepseek/deepseek-flash"), max_output_tokens=384)
+    payload = build_completions_payload(request)
+    assert payload["max_tokens"] == 384
+    assert payload["thinking"] == {"type": "disabled"}
+    assert "max_completion_tokens" not in payload
+    request.thinking_level = "high"
+    assert build_completions_payload(request).get("thinking") != {"type": "disabled"}
+    request.model = resolve_model("openai/gpt-4o")
+    payload = build_completions_payload(request)
+    assert payload["max_completion_tokens"] == 384
+    assert "max_tokens" not in payload and "thinking" not in payload
+
+
 @pytest.mark.asyncio
 async def test_openai_completions_stream_tool_calls_and_cache_usage() -> None:
     model = resolve_model("openai/gpt-4o")

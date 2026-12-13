@@ -12,14 +12,11 @@ from pathlib import Path
 
 from stratum.agent import (
     DEFAULT_SYSTEM_PROMPT,
-    AgentSession,
-    BudgetConfig,
     BudgetExceededEvent,
-    DiffDiagnosticsHook,
-    HarnessHook,
-    SubagentOrchestrator,
+    CodingAgentConfig,
     SubagentRole,
     TraceRecorder,
+    build_coding_agent,
     default_scout_model_for,
 )
 from stratum.ai import (
@@ -32,6 +29,8 @@ from stratum.ai import (
     ProviderRegistry,
     TextContent,
     ToolCallContent,
+    ToolResultMessage,
+    Usage,
     compute_usage,
     resolve_model,
 )
@@ -39,10 +38,11 @@ from stratum.context import (
     compute_prefix_fingerprint,
     estimate_context_tokens,
 )
+from stratum.context.compaction import SUMMARIZATION_SYSTEM_PROMPT
+from stratum.plugins.coding_summary import CODING_SUMMARIZATION_SYSTEM_PROMPT
 from stratum.policy import DockerSandbox, SandboxBackend, SandboxConfig, create_sandbox
 from stratum.recovery import CheckpointManager
-from stratum.session import MessageEntry, SessionManager
-from stratum.tools import attach_multi_agent, create_default_tools
+from stratum.session import CompactionEntry, MessageEntry, SessionManager
 
 from .configs import ABLATION_CONFIGS, DEFAULT_CONTEXT_ABLATION, AblationConfig
 from .report import (
@@ -53,6 +53,7 @@ from .report import (
     save_report,
 )
 from .tasks import EvalTask, load_tasks
+from .window import WindowGuard
 from .workspace import (
     IsolationMode,
     apply_post_test_patch,
@@ -128,7 +129,7 @@ def _build_simulated_provider(task: EvalTask, cfg: AblationConfig, model: ModelS
     coord_step_idx = {"n": 0}
     sub_step_idx: dict[str, int] = {}
 
-    def _compute_sim_usage(req: LLMRequest, active_model: ModelSpec) -> tuple[AssistantMessage | None, int, object]:
+    def _compute_sim_usage(req: LLMRequest, active_model: ModelSpec) -> tuple[int, Usage]:
         ck = req.cache_key or "default"
         st = sessions_state.setdefault(
             ck,
@@ -163,12 +164,21 @@ def _build_simulated_provider(task: EvalTask, cfg: AblationConfig, model: ModelS
             cache_write_tokens=cache_write,
             cost_spec=active_model.cost,
         )
-        return None, ts, usage
+        return ts, usage
 
     def _handler(req: LLMRequest, call_idx: int) -> AssistantMessage:
         active_model = req.model if req.model.cost.input > 0 else model
-        _, ts, usage = _compute_sim_usage(req, active_model)
+        ts, usage = _compute_sim_usage(req, active_model)
         sys_text = req.system_blocks[0].text if req.system_blocks else ""
+        if sys_text in (SUMMARIZATION_SYSTEM_PROMPT, CODING_SUMMARIZATION_SYSTEM_PROMPT):
+            return AssistantMessage(
+                content=(TextContent(text=f"## Goal\n{task.title}\n## Next Steps\nContinue the fix and run tests."),),
+                provider=active_model.provider,
+                model=active_model.model_id,
+                api=active_model.api,
+                usage=usage,
+                timestamp=ts,
+            )
 
         # Isolated subagent simulated turns (reads candidate files, returns compact brief)
         if "Explorer subagent" in sys_text or "Reviewer & Verifier subagent" in sys_text:
@@ -182,7 +192,7 @@ def _build_simulated_provider(task: EvalTask, cfg: AblationConfig, model: ModelS
                     provider=active_model.provider,
                     model=active_model.model_id,
                     api=active_model.api,
-                    usage=usage,  # type: ignore[arg-type]
+                    usage=usage,
                     stop_reason="tool_use",
                     timestamp=ts,
                 )
@@ -191,7 +201,7 @@ def _build_simulated_provider(task: EvalTask, cfg: AblationConfig, model: ModelS
                 provider=active_model.provider,
                 model=active_model.model_id,
                 api=active_model.api,
-                usage=usage,  # type: ignore[arg-type]
+                usage=usage,
                 stop_reason="stop",
                 timestamp=ts,
             )
@@ -205,7 +215,7 @@ def _build_simulated_provider(task: EvalTask, cfg: AblationConfig, model: ModelS
                 provider=active_model.provider,
                 model=active_model.model_id,
                 api=active_model.api,
-                usage=usage,  # type: ignore[arg-type]
+                usage=usage,
                 stop_reason="tool_use",
                 timestamp=ts,
             )
@@ -215,7 +225,7 @@ def _build_simulated_provider(task: EvalTask, cfg: AblationConfig, model: ModelS
             provider=active_model.provider,
             model=active_model.model_id,
             api=active_model.api,
-            usage=usage,  # type: ignore[arg-type]
+            usage=usage,
             stop_reason="stop",
             timestamp=ts,
         )
@@ -304,7 +314,7 @@ async def run_single_eval(
     model: ModelSpec,
     simulate: bool = False,
     api_key: str | None = None,
-    max_turns: int = 25,
+    max_turns: int | None = None,
     task_timeout_sec: float = 180.0,
     repo_cache_dir: Path | None = None,
     isolation_mode: IsolationMode = "archive",
@@ -383,13 +393,6 @@ async def run_single_eval(
             docker_memory=docker_memory,
             docker_image_override=docker_image_override,
         )
-        tools = create_default_tools(
-            workspace,
-            include_semantic=cfg.include_semantic_tools,
-            enable_diagnostics=False,
-            sandbox=task_sandbox,
-            session=session_mgr if (cfg.masking_policy.enabled or cfg.include_semantic_tools) else None,
-        )
         trace_file: Path | None = None
         if trace_dir is not None:
             safe_id = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in task.id)[:96]
@@ -399,38 +402,43 @@ async def run_single_eval(
                 trace_file.unlink()
         trace_recorder = TraceRecorder(path=trace_file)
 
-        eval_hooks: list[HarnessHook] = []
-        if cfg.enable_diagnostics:
-            eval_hooks.append(DiffDiagnosticsHook(workspace))
-        agent = AgentSession(
-            model=run_model,
-            session=session_mgr,
-            tools=tools,
-            system_prompt=_system_prompt_for_eval(task_sandbox, resolved_workdir),
-            registry=registry,
-            api_key=api_key,
-            cache_retention=cfg.prefix_config.cache_retention,
-            compaction_settings=cfg.compaction_settings,
-            masking_policy=cfg.masking_policy,
-            prefix_config=cfg.prefix_config,
-            inject_repo_map=cfg.inject_repo_map,
-            max_turns=max_turns,
-            budget_config=BudgetConfig(max_turns=max_turns, max_consecutive_identical_errors=3),
-            checkpoint_manager=CheckpointManager(workspace),
-            hooks=eval_hooks,
-            trace=trace_recorder,
-        )
+        role_models: dict[SubagentRole, ModelSpec] | None = None
+        if cfg.enable_multi_agent and resolved_scout is not None:
+            role_models = {"explorer": resolved_scout, "reviewer": resolved_scout}
 
-        orchestrator: SubagentOrchestrator | None = None
-        if cfg.enable_multi_agent:
-            role_models: dict[SubagentRole, ModelSpec] | None = None
-            if resolved_scout is not None:
-                role_models = {"explorer": resolved_scout, "reviewer": resolved_scout}
-            orchestrator = attach_multi_agent(
-                agent,
-                role_models=role_models,
+        window = cfg.compaction_settings.max_context_tokens
+        guard = WindowGuard(window - cfg.compaction_settings.reserve_tokens) if window and not cfg.compaction_settings.guard_window else None
+        recall = cfg.enable_session_recall
+        if recall is None:
+            recall = cfg.masking_policy.enabled or cfg.include_semantic_tools
+        assembled = build_coding_agent(
+            CodingAgentConfig(
+                cwd=workspace,
+                model=run_model,
+                session=session_mgr,
+                system_prompt=_system_prompt_for_eval(task_sandbox, resolved_workdir),
+                registry=registry,
+                api_key=api_key,
+                cache_retention=cfg.prefix_config.cache_retention,
+                include_semantic_tools=cfg.include_semantic_tools,
+                enable_diagnostics=cfg.enable_diagnostics,
+                enable_session_recall=recall,
+                hooks=[*cfg.legacy_hooks(), *([guard] if guard else [])],
+                enable_multi_agent=cfg.enable_multi_agent,
+                sandbox=task_sandbox,
+                context_policy=cfg.context_policy,
+                compaction_settings=cfg.compaction_settings,
+                prefix_config=cfg.prefix_config,
+                inject_repo_map=cfg.inject_repo_map,
+                max_turns=max_turns,
+                checkpoint_manager=CheckpointManager(workspace),
+                subagent_role_models=role_models,
                 auto_heterogeneous_routing=cfg.heterogeneous_routing,
+                trace=trace_recorder,
             )
+        )
+        agent = assembled.session
+        orchestrator = assembled.orchestrator
 
         error_str: str | None = None
         timed_out = False
@@ -453,6 +461,8 @@ async def run_single_eval(
             error_str = f"Task timed out after {task_timeout_sec:.0f}s"
         except Exception as exc:
             error_str = str(exc)
+        finally:
+            await agent.aclose()
 
         model_patch = await asyncio.to_thread(extract_model_patch, workspace)
 
@@ -495,6 +505,22 @@ async def run_single_eval(
         tool_calls = sum(len(m.tool_calls) for m in assistant_msgs)
         peak_prompt = max((m.usage.prompt_tokens for m in assistant_msgs), default=0)
         usage = agent.cumulative_usage()
+        main_usage = Usage.combine([message.usage for message in assistant_msgs])
+        summaries = [entry for entry in branch if isinstance(entry, CompactionEntry)]
+        discarded = agent.background_compaction.discarded_usage
+        summary_usage = Usage.combine([entry.usage for entry in summaries if entry.usage is not None] + discarded)
+        summary_prompts = [tokens for entry in summaries for tokens in entry.details.get("summary_prompt_tokens", [])]
+        summary_outputs = [tokens for entry in summaries for tokens in entry.details.get("summary_output_tokens", [])]
+        summary_prompts.extend(usage.prompt_tokens for usage in discarded)
+        summary_outputs.extend(usage.output_tokens for usage in discarded)
+        calls = [call for message in assistant_msgs for call in message.tool_calls]
+        reads = [str(call.arguments["path"]) for call in calls if call.name == "read" and "path" in call.arguments]
+        recall_results = [
+            entry.message for entry in branch
+            if isinstance(entry, MessageEntry) and isinstance(entry.message, ToolResultMessage)
+            and entry.message.tool_name == "session_recall"
+        ]
+        effective_window = window or run_model.context_window
         cache_rep = agent.cache_report()
         unexpected_missed = sum(m.missed_tokens for m in cache_rep.misses if m.reason == "prefix_mutated")
 
@@ -536,13 +562,31 @@ async def run_single_eval(
             turns=len(assistant_msgs),
             tool_calls=tool_calls,
             peak_prompt_tokens=peak_prompt,
-            total_prompt_tokens=usage.prompt_tokens,
-            cache_read_tokens=usage.cache_read_tokens,
+            total_prompt_tokens=main_usage.prompt_tokens,
+            cache_read_tokens=main_usage.cache_read_tokens,
             cache_hit_rate=cache_rep.overall_hit_rate,
             missed_tokens=cache_rep.missed_tokens,
             missed_cost_usd=cache_rep.missed_cost_usd,
             epoch_collapses=cache_rep.epoch_resets,
-            compactions=cache_rep.compaction_resets,
+            compactions=len(summaries),
+            main_cost_usd=main_usage.cost.total,
+            summary_cost_usd=summary_usage.cost.total,
+            summary_calls=len(summary_prompts),
+            summary_prompt_tokens=summary_usage.prompt_tokens,
+            peak_summary_prompt_tokens=max(summary_prompts, default=0),
+            peak_summary_output_tokens=max(summary_outputs, default=0),
+            peak_total_tokens=max((message.usage.total_tokens for message in assistant_msgs), default=0),
+            over_window_total=sum(message.usage.total_tokens > effective_window for message in assistant_msgs),
+            over_window_summary_total=sum(
+                prompt + output > effective_window for prompt, output in zip(summary_prompts, summary_outputs, strict=True)
+            ),
+            context_window=effective_window,
+            over_window_requests=sum(message.usage.prompt_tokens > effective_window for message in assistant_msgs),
+            over_window_summaries=sum(tokens > effective_window for tokens in summary_prompts),
+            trimmed_requests=guard.trimmed_requests if guard else 0,
+            repeated_reads=len(reads) - len(set(reads)),
+            recall_calls=sum(call.name == "session_recall" for call in calls),
+            recall_hits=sum(not result.is_error and result.details.get("matches", 1) > 0 for result in recall_results),
             # Total cost ALWAYS includes subagent spend for honest single-vs-multi comparisons
             total_cost_usd=usage.cost.total + sub_cost,
             duration_sec=duration,
@@ -604,6 +648,22 @@ def _load_resume_metrics(
                 missed_cost_usd=float(item["missed_cost_usd"]),
                 epoch_collapses=int(item["epoch_collapses"]),
                 compactions=int(item["compactions"]),
+                main_cost_usd=float(item.get("main_cost_usd", 0)),
+                summary_cost_usd=float(item.get("summary_cost_usd", 0)),
+                summary_calls=int(item.get("summary_calls", 0)),
+                summary_prompt_tokens=int(item.get("summary_prompt_tokens", 0)),
+                peak_summary_prompt_tokens=int(item.get("peak_summary_prompt_tokens", 0)),
+                peak_summary_output_tokens=int(item.get("peak_summary_output_tokens", 0)),
+                peak_total_tokens=int(item.get("peak_total_tokens", 0)),
+                over_window_total=int(item.get("over_window_total", 0)),
+                over_window_summary_total=int(item.get("over_window_summary_total", 0)),
+                context_window=int(item.get("context_window", 0)),
+                over_window_requests=int(item.get("over_window_requests", 0)),
+                over_window_summaries=int(item.get("over_window_summaries", 0)),
+                trimmed_requests=int(item.get("trimmed_requests", 0)),
+                repeated_reads=int(item.get("repeated_reads", 0)),
+                recall_calls=int(item.get("recall_calls", 0)),
+                recall_hits=int(item.get("recall_hits", 0)),
                 total_cost_usd=float(item["total_cost_usd"]),
                 duration_sec=float(item["duration_sec"]),
                 error=item.get("error"),
@@ -629,7 +689,7 @@ async def run_ablation_suite(
     model: ModelSpec,
     simulate: bool = False,
     api_key: str | None = None,
-    max_turns: int = 25,
+    max_turns: int | None = None,
     task_timeout_sec: float = 180.0,
     verbose: bool = False,
     concurrency: int = 1,
@@ -762,7 +822,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tasks-file", default=None, help="JSON or JSONL (including SWE-bench) evaluation tasks file")
     parser.add_argument("--tasks", nargs="+", default=None, help="Optional subset of task IDs to run")
     parser.add_argument("--limit", type=int, default=None, help="Optional cap on number of tasks to run from tasks file")
-    parser.add_argument("--max-turns", type=int, default=25, help="Max turns per task (use 35-50 for large SWE-bench repos)")
+    parser.add_argument("--max-turns", type=int, help="Optional turn limit per task (default: unlimited)")
     parser.add_argument("--task-timeout", type=float, default=180.0, help="Per-task timeout in seconds")
     parser.add_argument("--concurrency", type=int, default=1, help="Number of eval tasks to run in parallel")
     parser.add_argument("--repo-cache-dir", default=".stratum/eval_repos", help="Local bare-mirror cache for Git/SWE-bench repos")

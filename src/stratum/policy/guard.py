@@ -1,30 +1,19 @@
-"""Minimal local safety guard: workspace path confinement, secret-file blocking, and shell HITL confirmation."""
+"""Workspace access guard: path confinement, secret-file blocking, Plan Mode, and shell HITL approval."""
 
 from __future__ import annotations
 
 import fnmatch
 import inspect
 import re
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from stratum.agent.types import BeforeToolCallResult
+from stratum.agent.contracts import ApprovalCallback, ApprovalRequest
+from stratum.agent.types import AgentTool, BeforeToolCallResult, is_read_only_tool
 from stratum.ai.types import AssistantMessage, ToolCallContent
 
 PolicyDecisionKind = Literal["allow", "confirm", "deny"]
-
-
-@dataclass(frozen=True, slots=True)
-class ApprovalRequest:
-    tool_name: str
-    arguments: dict[str, object]
-    reason: str
-
-
-ApprovalCallback = Callable[[ApprovalRequest], Awaitable[bool] | bool]
-
 
 DEFAULT_SECRET_GLOBS: tuple[str, ...] = (
     ".env",
@@ -52,6 +41,12 @@ CONFIRM_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("git state mutation", re.compile(r"(?i)\bgit\s+(commit|push|checkout|switch|rebase|merge)\b")),
 )
 
+_FALLBACK_READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    {"read", "grep", "glob", "repo_map", "symbol_outline", "find_references", "session_recall", "skill_load", "skill_read_resource"}
+)
+_FALLBACK_PLAN_BLOCKED_TOOLS: frozenset[str] = frozenset({"write", "edit", "bash"})
+_PATH_CHECKED_TOOLS: frozenset[str] = frozenset({"read", "write", "edit", "grep", "symbol_outline"})
+
 
 @dataclass(frozen=True, slots=True)
 class PolicyConfig:
@@ -70,7 +65,7 @@ class PolicyEvaluation:
 
 
 class WorkspacePolicyGuard:
-    """Evaluates tool calls for workspace path safety and shell risk, with optional HITL approval."""
+    """Evaluates tool calls for workspace path safety, Plan Mode, and shell risk, with optional HITL approval."""
 
     def __init__(
         self,
@@ -129,33 +124,60 @@ class WorkspacePolicyGuard:
 
         return PolicyEvaluation("allow")
 
-    def evaluate(self, tool_call: ToolCallContent) -> PolicyEvaluation:
+    @staticmethod
+    def _is_mutating_role(role: str, role_registry: Any | None) -> bool:
+        if role_registry is not None and hasattr(role_registry, "get"):
+            spec = role_registry.get(role)
+            if spec is not None:
+                return bool(getattr(spec, "can_mutate_workspace", True))
+        return role == "coder"
+
+    def evaluate(
+        self,
+        tool_call: ToolCallContent,
+        *,
+        tool: AgentTool | None = None,
+        role_registry: Any | None = None,
+    ) -> PolicyEvaluation:
         if not self.config.enabled:
             return PolicyEvaluation("allow")
 
         if self.plan_mode:
-            if tool_call.name in ("write", "edit", "bash"):
+            if tool_call.name == "delegate_task":
+                role = str(tool_call.arguments.get("role", ""))
+                if self._is_mutating_role(role, role_registry):
+                    return PolicyEvaluation(
+                        "deny",
+                        f"Delegating to mutating '{role}' subagent is blocked in Plan Mode (read-only).",
+                    )
+            elif tool_call.name == "delegate_parallel":
+                raw_tasks = tool_call.arguments.get("tasks")
+                if isinstance(raw_tasks, list):
+                    for item in raw_tasks:
+                        if isinstance(item, dict):
+                            role = str(item.get("role", ""))
+                            if self._is_mutating_role(role, role_registry):
+                                return PolicyEvaluation(
+                                    "deny",
+                                    f"Delegating to mutating '{role}' subagent is blocked in Plan Mode (read-only).",
+                                )
+            elif tool_call.name == "update_plan":
+                pass
+            elif tool is not None:
+                if not is_read_only_tool(tool):
+                    return PolicyEvaluation(
+                        "deny",
+                        f"Tool '{tool_call.name}' is blocked in Plan Mode (read-only). "
+                        "Inspect state, call update_plan, and wait for user approval to switch to Build Mode.",
+                    )
+            elif tool_call.name in _FALLBACK_PLAN_BLOCKED_TOOLS:
                 return PolicyEvaluation(
                     "deny",
                     f"Tool '{tool_call.name}' is blocked in Plan Mode (read-only). "
                     "Inspect code, call update_plan, and wait for user approval to switch to Build Mode.",
                 )
-            if tool_call.name == "delegate_task" and str(tool_call.arguments.get("role", "")) == "coder":
-                return PolicyEvaluation(
-                    "deny",
-                    "Delegating to mutating 'coder' subagent is blocked in Plan Mode (read-only).",
-                )
-            if tool_call.name == "delegate_parallel":
-                raw_tasks = tool_call.arguments.get("tasks")
-                if isinstance(raw_tasks, list) and any(
-                    isinstance(t, dict) and str(t.get("role", "")) == "coder" for t in raw_tasks
-                ):
-                    return PolicyEvaluation(
-                        "deny",
-                        "Delegating to mutating 'coder' subagent is blocked in Plan Mode (read-only).",
-                    )
 
-        if tool_call.name in ("read", "write", "edit", "grep", "symbol_outline"):
+        if tool_call.name in _PATH_CHECKED_TOOLS:
             raw_path = tool_call.arguments.get("path")
             if isinstance(raw_path, str) and raw_path.strip():
                 return self._check_path(raw_path.strip())
@@ -168,31 +190,54 @@ class WorkspacePolicyGuard:
 
         return PolicyEvaluation("allow")
 
+    async def review_interrupted(
+        self,
+        tool_call: ToolCallContent,
+        *,
+        tool: AgentTool | None = None,
+    ) -> BeforeToolCallResult | None:
+        if tool is not None:
+            if is_read_only_tool(tool):
+                return None
+        elif tool_call.name in _FALLBACK_READ_ONLY_TOOLS:
+            return None
+        if self.evaluate(tool_call, tool=tool).decision != "allow":
+            return None
+        return await self._confirm(
+            tool_call,
+            "Previous operation interrupted. Verify its effects before approving another call.",
+        )
+
     async def before_tool_call(
         self,
         _assistant_message: AssistantMessage,
         tool_call: ToolCallContent,
+        *,
+        tool: AgentTool | None = None,
+        role_registry: Any | None = None,
     ) -> BeforeToolCallResult | None:
-        ev = self.evaluate(tool_call)
+        ev = self.evaluate(tool_call, tool=tool, role_registry=role_registry)
         if ev.decision == "allow":
             return None
         if ev.decision == "deny":
             return BeforeToolCallResult.deny(ev.reason)
 
-        # decision == "confirm"
+        return await self._confirm(tool_call, ev.reason)
+
+    async def _confirm(self, tool_call: ToolCallContent, reason: str) -> BeforeToolCallResult | None:
         if self.approval_callback is None:
             return BeforeToolCallResult.require_approval(
-                f"{ev.reason} (no approval handler configured)"
+                f"{reason} (no approval handler configured)"
             )
 
         req = ApprovalRequest(
             tool_name=tool_call.name,
             arguments=dict(tool_call.arguments),
-            reason=ev.reason,
+            reason=reason,
         )
         approved = self.approval_callback(req)
         if inspect.isawaitable(approved):
             approved = await approved
         if approved:
             return None
-        return BeforeToolCallResult.deny(f"User denied tool call: {ev.reason}")
+        return BeforeToolCallResult.deny(f"User denied tool call: {reason}")

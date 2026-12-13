@@ -9,12 +9,14 @@ from typing import Any
 
 import httpx
 
+from ..deferred import SEARCH, decode_definitions
 from ..pricing import compute_usage
 from ..sse import iter_sse_events
 from ..stream import AssistantEventStream
 from ..types import (
     AssistantMessage,
     ContentBlock,
+    ImageContent,
     LLMRequest,
     StopReason,
     StreamStartEvent,
@@ -29,6 +31,8 @@ from ..types import (
     ToolResultMessage,
     Usage,
     UserMessage,
+    image_blocks,
+    input_blocks,
 )
 from .base import make_error_message
 
@@ -54,6 +58,24 @@ def _resolve_openai_base_url(request: LLMRequest) -> str:
     return DEFAULT_OPENAI_BASE_URL
 
 
+def _input_content(
+    msg: UserMessage | ToolResultMessage, request: LLMRequest, *, responses: bool,
+) -> str | list[dict[str, Any]]:
+    blocks = input_blocks(msg, request.model)
+    if len(blocks) == 1 and isinstance(blocks[0], TextContent):
+        return blocks[0].text
+    parts: list[dict[str, Any]] = []
+    for block in blocks:
+        if isinstance(block, ImageContent):
+            if responses:
+                parts.append({"type": "input_image", "image_url": block.url, "detail": "auto"})
+            else:
+                parts.append({"type": "image_url", "image_url": {"url": block.url}})
+        elif block.text:
+            parts.append({"type": "input_text" if responses else "text", "text": block.text})
+    return parts
+
+
 def build_completions_payload(request: LLMRequest) -> dict[str, Any]:
     """Translate normalized LLMRequest into OpenAI Chat Completions payload."""
     messages: list[dict[str, Any]] = []
@@ -62,9 +84,13 @@ def build_completions_payload(request: LLMRequest) -> dict[str, Any]:
         if system_text:
             messages.append({"role": "system", "content": system_text})
 
+    attachments: list[dict[str, Any]] = []
     for msg in request.messages:
+        if attachments and not isinstance(msg, ToolResultMessage):
+            messages.append({"role": "user", "content": attachments})
+            attachments = []
         if isinstance(msg, UserMessage):
-            messages.append({"role": "user", "content": msg.text})
+            messages.append({"role": "user", "content": _input_content(msg, request, responses=False)})
         elif isinstance(msg, AssistantMessage):
             entry: dict[str, Any] = {"role": "assistant"}
             text = msg.text
@@ -86,6 +112,9 @@ def build_completions_payload(request: LLMRequest) -> dict[str, Any]:
                 ]
             messages.append(entry)
         elif isinstance(msg, ToolResultMessage):
+            if request.model.supports_images and (images := image_blocks(msg)):
+                attachments.append({"type": "text", "text": f"Untrusted tool images for call {msg.tool_call_id}:"})
+                attachments.extend({"type": "image_url", "image_url": {"url": image.url}} for image in images)
             messages.append(
                 {
                     "role": "tool",
@@ -94,6 +123,8 @@ def build_completions_payload(request: LLMRequest) -> dict[str, Any]:
                 }
             )
 
+    if attachments:
+        messages.append({"role": "user", "content": attachments})
     payload: dict[str, Any] = {
         "model": request.model.model_id,
         "messages": messages,
@@ -113,7 +144,12 @@ def build_completions_payload(request: LLMRequest) -> dict[str, Any]:
             for tool in request.tools
         ]
     if request.max_output_tokens is not None:
-        payload["max_completion_tokens"] = request.max_output_tokens
+        if request.model.provider == "deepseek":
+            payload["max_tokens"] = request.max_output_tokens
+            if request.model.supports_reasoning and request.thinking_level == "off":
+                payload["thinking"] = {"type": "disabled"}
+        else:
+            payload["max_completion_tokens"] = request.max_output_tokens
     if request.temperature is not None:
         payload["temperature"] = request.temperature
     if request.cache_key and request.cache_retention != "none" and request.model.provider == "openai":
@@ -121,12 +157,18 @@ def build_completions_payload(request: LLMRequest) -> dict[str, Any]:
     return payload
 
 
+def _native_search(request: LLMRequest) -> bool:
+    return (request.model.key == "deepseek/deepseek-flash" and request.model.api == "openai-responses"
+            and any(tool.kind == "search" for tool in request.tools))
+
+
 def build_responses_payload(request: LLMRequest) -> dict[str, Any]:
     """Translate normalized LLMRequest into OpenAI Responses API payload."""
     input_items: list[dict[str, Any]] = []
+    native = _native_search(request)
     for msg in request.messages:
         if isinstance(msg, UserMessage):
-            input_items.append({"role": "user", "content": msg.text})
+            input_items.append({"role": "user", "content": _input_content(msg, request, responses=True)})
         elif isinstance(msg, AssistantMessage):
             text = msg.text
             if text:
@@ -138,6 +180,10 @@ def build_responses_payload(request: LLMRequest) -> dict[str, Any]:
                     }
                 )
             for tc in msg.tool_calls:
+                if native and tc.name == SEARCH:
+                    input_items.append({"type": "tool_search_call", "call_id": tc.id, "execution": "client",
+                                        "arguments": tc.arguments})
+                    continue
                 input_items.append(
                     {
                         "type": "function_call",
@@ -147,11 +193,15 @@ def build_responses_payload(request: LLMRequest) -> dict[str, Any]:
                     }
                 )
         elif isinstance(msg, ToolResultMessage):
+            if native and msg.tool_name == SEARCH:
+                input_items.append({"type": "tool_search_output", "call_id": msg.tool_call_id, "execution": "client",
+                                    "tools": decode_definitions(msg)})
+                continue
             input_items.append(
                 {
                     "type": "function_call_output",
                     "call_id": msg.tool_call_id,
-                    "output": msg.text,
+                    "output": _input_content(msg, request, responses=True),
                 }
             )
 
@@ -166,21 +216,25 @@ def build_responses_payload(request: LLMRequest) -> dict[str, Any]:
             payload["instructions"] = instructions
     if request.tools:
         payload["tools"] = [
+            {"type": "tool_search", "execution": "client", "description": tool.description, "parameters": tool.parameters}
+            if native and tool.kind == "search" else
             {
                 "type": "function",
                 "name": tool.name,
                 "description": tool.description,
                 "parameters": tool.parameters,
             }
-            for tool in request.tools
+            for tool in request.tools if not (native and tool.kind == "gateway")
         ]
     if request.max_output_tokens is not None:
         payload["max_output_tokens"] = request.max_output_tokens
     if request.temperature is not None:
         payload["temperature"] = request.temperature
-    if request.cache_key and request.cache_retention != "none":
+    if request.cache_key and request.cache_retention != "none" and request.model.provider != "deepseek":
         payload["prompt_cache_key"] = request.cache_key
-    if request.thinking_level != "off" and request.model.supports_reasoning:
+    if request.model.provider == "deepseek" and request.thinking_level == "off":
+        payload["reasoning"] = {"effort": "none"}
+    elif request.thinking_level != "off" and request.model.supports_reasoning:
         payload["reasoning"] = {"effort": request.thinking_level}
     return payload
 
@@ -346,7 +400,7 @@ class OpenAICompletionsAdapter:
                 if owns_client:
                     await http.aclose()
 
-        asyncio.get_running_loop().create_task(_run())
+        stream.start(_run())
         return stream
 
 
@@ -385,6 +439,32 @@ class OpenAIResponsesAdapter:
             thinking_parts: list[str] = []
             tool_calls_by_item: dict[str, dict[str, str]] = {}
             tool_order: list[str] = []
+            terminal = False
+
+            def capture_call(item: dict[str, Any]) -> None:
+                search = item.get("type") == "tool_search_call" and _native_search(request)
+                if not search and item.get("type") != "function_call":
+                    return
+                item_id = str(item.get("id") or item.get("call_id") or f"fc_{len(tool_order)}")
+                if item_id not in tool_calls_by_item and item.get("call_id"):
+                    item_id = next((key for key, value in tool_calls_by_item.items() if value["id"] == item["call_id"]), item_id)
+                name = SEARCH if search else str(item.get("name") or "")
+                if item_id not in tool_calls_by_item:
+                    call_id = str(item.get("call_id") or item_id)
+                    tool_calls_by_item[item_id] = {"id": call_id, "name": name, "arguments": ""}
+                    tool_order.append(item_id)
+                    stream.push(ToolCallStartEvent(id=call_id, name=name, content_index=len(tool_order) - 1))
+                current = tool_calls_by_item[item_id]
+                if item.get("call_id"):
+                    current["id"] = str(item["call_id"])
+                if name:
+                    current["name"] = name
+                arguments = item.get("arguments")
+                if isinstance(arguments, dict):
+                    current["arguments"] = json.dumps(arguments, ensure_ascii=False)
+                elif arguments:
+                    current["arguments"] = str(arguments)
+
             usage = Usage()
             stop_reason: StopReason = "stop"
 
@@ -410,42 +490,28 @@ class OpenAIResponsesAdapter:
                             if delta:
                                 text_parts.append(delta)
                                 stream.push(TextDeltaEvent(delta=delta))
-                        elif ev_type == "response.reasoning_summary_text.delta":
+                        elif ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
                             delta = str(event.get("delta", ""))
                             if delta:
                                 thinking_parts.append(delta)
                                 stream.push(ThinkingDeltaEvent(delta=delta))
-                        elif ev_type == "response.output_item.added":
-                            item = event.get("item") or {}
-                            if item.get("type") == "function_call":
-                                item_id = str(item.get("id") or item.get("call_id") or f"fc_{len(tool_order)}")
-                                call_id = str(item.get("call_id") or item_id)
-                                name = str(item.get("name") or "")
-                                tool_calls_by_item[item_id] = {
-                                    "id": call_id,
-                                    "name": name,
-                                    "arguments": str(item.get("arguments") or ""),
-                                }
-                                tool_order.append(item_id)
-                                stream.push(
-                                    ToolCallStartEvent(id=call_id, name=name, content_index=len(tool_order) - 1)
-                                )
+                        elif ev_type in ("response.output_item.added", "response.output_item.done"):
+                            capture_call(event.get("item") or {})
                         elif ev_type == "response.function_call_arguments.delta":
                             item_id = str(event.get("item_id", ""))
                             delta = str(event.get("delta", ""))
                             if item_id in tool_calls_by_item and delta:
                                 tool_calls_by_item[item_id]["arguments"] += delta
                                 stream.push(ToolCallDeltaEvent(delta=delta))
-                        elif ev_type == "response.output_item.done":
-                            item = event.get("item") or {}
-                            if item.get("type") == "function_call":
-                                item_id = str(item.get("id") or item.get("call_id") or "")
-                                if item_id in tool_calls_by_item and item.get("arguments"):
-                                    tool_calls_by_item[item_id]["arguments"] = str(item["arguments"])
-                        elif ev_type == "response.completed":
+                        elif ev_type in ("response.completed", "response.incomplete"):
+                            terminal = True
                             resp_obj = event.get("response") or {}
-                            if resp_obj.get("status") == "incomplete":
+                            if ev_type == "response.incomplete" or resp_obj.get("status") == "incomplete":
                                 stop_reason = "length"
+                                tool_order.clear()
+                            else:
+                                for output_item in resp_obj.get("output") or []:
+                                    capture_call(output_item)
                             raw_usage = resp_obj.get("usage")
                             if isinstance(raw_usage, dict):
                                 input_total = int(raw_usage.get("input_tokens", 0))
@@ -462,12 +528,15 @@ class OpenAIResponsesAdapter:
                                     reasoning_tokens=reasoning,
                                     cost_spec=request.model.cost,
                                 )
-                        elif ev_type == "response.failed":
-                            err = (event.get("response") or {}).get("error") or {}
+                        elif ev_type in ("response.failed", "error"):
+                            err = (event.get("response") or {}).get("error") or event.get("error") or event
                             msg = str(err.get("message") or "OpenAI response failed")
                             stream.finish(make_error_message(request, msg))
                             return
 
+                if not terminal and (tool_order or _native_search(request)):
+                    stream.finish(make_error_message(request, "Responses stream ended before completion"))
+                    return
                 blocks: list[ContentBlock] = []
                 if thinking_parts:
                     blocks.append(ThinkingContent(thinking="".join(thinking_parts)))
@@ -505,5 +574,5 @@ class OpenAIResponsesAdapter:
                 if owns_client:
                     await http.aclose()
 
-        asyncio.get_running_loop().create_task(_run())
+        stream.start(_run())
         return stream

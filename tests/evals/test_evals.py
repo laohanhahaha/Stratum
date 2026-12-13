@@ -5,23 +5,108 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from evals.configs import ABLATION_CONFIGS
 from evals.datasets import BENCHMARK_PRESETS, mine_git_pr_tasks, write_jsonl
 from evals.report import TaskRunMetrics, render_markdown_report, save_predictions_jsonl, save_report
 from evals.runner import (
     _build_eval_sandbox,
     _system_prompt_for_eval,
     _verify_workspace,
+    build_parser,
     run_ablation_suite,
 )
 from evals.tasks import BUILTIN_TASKS, EvalTask, load_tasks, task_from_dict
 from evals.workspace import apply_post_test_patch, extract_model_patch, prepare_task_workspace
 
-from stratum.ai import resolve_model
+from stratum.agent import AgentSession, compaction_only
+from stratum.ai import (
+    AssistantMessage,
+    FauxProvider,
+    ModelSpec,
+    ProviderRegistry,
+    TextContent,
+    ToolCallContent,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+    resolve_model,
+)
+from stratum.context import compute_compaction_threshold
 from stratum.policy import DockerSandbox
 from stratum.policy import sandbox as sandbox_mod
+from stratum.session import SessionManager
+
+
+@pytest.mark.parametrize("scenario", ["epoch", "compact"])
+@pytest.mark.parametrize("window_k", [8, 16, 32, 64, 96, 128])
+async def test_delayed_recall_requires_hidden_evidence_and_correct_answer(
+    tmp_path: Path, scenario: str, window_k: int,
+) -> None:
+    from evals.audit_window import audit_report
+    from evals.recall_probe import ARTIFACT, RELEASE, run_probe
+
+    model = ModelSpec(provider="faux", model_id="probe", api="faux", context_window=1_000_000)
+    window = window_k * 1024
+    call = ToolCallContent(id="search", name="session_recall", arguments={"query": "ARTIFACT_LABEL"})
+    search = AssistantMessage(
+        (call,), "faux", "probe", "faux", stop_reason="tool_use", usage=Usage(input_tokens=window // 4),
+    )
+    summary = AssistantMessage((TextContent(text=f"Keep release {RELEASE}"),), "faux", "probe", "faux")
+    answer = AssistantMessage((TextContent(text=f"{RELEASE} {ARTIFACT}"),), "faux", "probe", "faux")
+    for final, correct in ((answer, True), (summary, False)):
+        provider = FauxProvider(([summary] if scenario == "compact" else []) + [search, final])
+        registry = ProviderRegistry()
+        registry.register("faux", provider)
+        result = await run_probe(scenario, f"recall_{window_k}k", model, tmp_path, registry=registry)
+        assert result["context_window"] == window
+        assert result["history_estimate_tokens"] >= window * 0.72
+        assert (result["history_estimate_tokens"] > window * 0.8) == (scenario == "compact")
+        assert result["initial_compactions"] == int(scenario == "compact")
+        assert result["initial_epochs"] == int(scenario == "epoch")
+        assert result["constraint_correct"] and not result["initially_visible"]
+        assert result["tool_returned_artifact"] and result["verified_recall"] is correct
+        report = tmp_path / "latest.json"
+        if window_k == 8:
+            del result["context_window"]
+        report.write_text(json.dumps({"runs": [result]}), encoding="utf-8")
+        audited = audit_report(report)[0]
+        assert audited["context_window"] == window and audited["over_total"] == 0
+
+
+async def test_matched_context_policies_change_only_the_visible_log() -> None:
+    full = ABLATION_CONFIGS["cache_aware_full"]
+    summary = ABLATION_CONFIGS["compaction_only"]
+    assert replace(summary, name=full.name, description=full.description, masking_policy=full.masking_policy) == full
+    model = ModelSpec(provider="faux", model_id="context-test", api="faux", context_window=64_000)
+    log = "running test successfully\n" * 1200
+    call = ToolCallContent(id="log", name="bash", arguments={"command": "pytest"})
+    for config, expected_epochs in ((summary, 0), (full, 1)):
+        history = SessionManager.in_memory()
+        history.append_message(UserMessage(content="Run tests"))
+        history.append_message(AssistantMessage((call,), "faux", model.model_id, "faux", stop_reason="tool_use"))
+        original = ToolResultMessage(call.id, call.name, (TextContent(text=log),))
+        history.append_message(original)
+        provider = FauxProvider([AssistantMessage((TextContent(text="done"),), "faux", model.model_id, "faux")])
+        registry = ProviderRegistry()
+        registry.register("faux", provider)
+        agent = AgentSession(
+            model=model,
+            session=history,
+            registry=registry,
+            context_policy=config.context_policy,
+            compaction_settings=config.compaction_settings,
+            hooks=replace(config, masking_policy=replace(config.masking_policy, protect_recent_turns=0, soft_context_ceiling_tokens=1)).legacy_hooks(),
+            prefix_config=config.prefix_config,
+        )
+        await agent.prompt("Continue").result()
+        visible = next(msg for msg in provider.requests[0].messages if isinstance(msg, ToolResultMessage))
+        assert (visible.text == log) == (expected_epochs == 0)
+        assert original.text == log
+        assert agent.context_snapshot().epoch_collapses == expected_epochs
 
 
 def test_builtin_and_json_eval_tasks_initially_fail_before_fix(tmp_path: Path) -> None:
@@ -33,6 +118,87 @@ def test_builtin_and_json_eval_tasks_initially_fail_before_fix(tmp_path: Path) -
         ws = tmp_path / task.id
         task.materialize(ws)
         assert _verify_workspace(ws, task.verify_command) is False, f"{task.id} passed before fix!"
+
+
+@pytest.mark.parametrize("window_k", [8, 16, 32, 64, 96, 128, 272])
+def test_restricted_window_presets_share_budget_across_policies(window_k: int) -> None:
+    window = 272_000 if window_k == 272 else window_k * 1024
+    policies = {"truncate": None, "summary": compaction_only, "layered": compaction_only, "recall": compaction_only}
+    for name, policy in policies.items():
+        config = ABLATION_CONFIGS[f"{name}_{window_k}k"]
+        settings = config.compaction_settings
+        assert config.context_policy is policy
+        assert bool(config.legacy_hooks()) == (name in ("layered", "recall"))
+        assert config.enable_session_recall is (name == "recall")
+        assert settings.max_context_tokens == window
+        assert settings.reserve_tokens == window // 8
+        assert settings.keep_recent_tokens == window // 4
+        assert settings.summary_max_tokens == 768
+        assert compute_compaction_threshold(1_000_000, settings) == window * 4 // 5
+    assert ABLATION_CONFIGS["window_reference"].compaction_settings.max_context_tokens is None
+
+
+def test_long_horizon_threshold_counts_only_active_request_and_new_tail() -> None:
+    settings = ABLATION_CONFIGS["summary_272k"].compaction_settings
+    model = ModelSpec("faux", "long", "faux", context_window=1_000_000)
+    agent = AgentSession(model=model, compaction_settings=settings, system_prompt="")
+    for _ in range(3):
+        agent.session.append_message(AssistantMessage((), "faux", "long", "faux", usage=Usage(input_tokens=217_600)))
+    assert agent.context_snapshot().compaction_threshold == 217_600
+    assert not agent.should_compact()
+    agent.session.append_message(UserMessage(content="Continue"))
+    assert agent.should_compact()
+
+
+def test_eval_turn_limit_is_opt_in_and_independent_of_timeout() -> None:
+    parser = build_parser()
+    assert parser.parse_args([]).max_turns is None
+    assert parser.parse_args(["--task-timeout", "3600"]).max_turns is None
+    assert parser.parse_args(["--max-turns", "2"]).max_turns == 2
+
+
+@pytest.mark.asyncio
+async def test_restricted_window_accounts_for_summary_calls_and_preserves_simulation(tmp_path: Path) -> None:
+    task = BUILTIN_TASKS[0]
+    test_file = "tests/test_checkout.py"
+    log = ("# " + "verbose test fixture data " * 5 + "\n") * 200
+    files = {**task.files, test_file: task.files[test_file] + log}
+    results = await run_ablation_suite(
+        config_names=["truncate_8k", "summary_8k"],
+        tasks=[replace(task, files=files)],
+        model=resolve_model("deepseek/deepseek-flash"),
+        simulate=True,
+        output_dir=tmp_path,
+    )
+    truncated, summarized = results
+    assert truncated.passed and summarized.passed
+    assert truncated.turns == summarized.turns
+    assert truncated.compactions == 0 and truncated.trimmed_requests > 0
+    assert summarized.compactions > 0 and summarized.summary_calls >= summarized.compactions
+    assert summarized.summary_prompt_tokens > 0
+    assert summarized.total_cost_usd == pytest.approx(summarized.main_cost_usd + summarized.summary_cost_usd)
+    assert summarized.summary_cost_usd > 0
+    assert summarized.context_window == 8192 and summarized.over_window_requests == 0
+    assert summarized.peak_total_tokens == summarized.peak_prompt_tokens + 60
+    assert summarized.over_window_total == 0
+    assert summarized.peak_summary_output_tokens == 60
+    assert "context_compaction" in Path(summarized.trace_path or "").read_text(encoding="utf-8")
+    root = next(
+        span for span in map(json.loads, Path(summarized.trace_path or "").read_text(encoding="utf-8").splitlines())
+        if span["name"] == "agent_run"
+    )
+    assert root["attributes"]["max_turns"] is None
+    from evals.audit_window import audit_report
+
+    audited = audit_report(tmp_path / "latest.json")
+    assert audited[1]["summary_calls"] == summarized.summary_calls
+    assert audited[1]["over_total"] == 0
+    assert audited[1]["within_window_pass"]
+    report = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    report["runs"][1]["total_cost_usd"] += 0.005
+    (tmp_path / "latest.json").write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="total_cost_usd"):
+        audit_report(tmp_path / "latest.json")
 
 
 @pytest.mark.asyncio
@@ -496,3 +662,23 @@ def test_resume_retries_runtime_and_zero_token_api_errors(tmp_path: Path) -> Non
     assert ("t_pass", "multi_agent_same") in loaded
     assert ("t_real_fail", "multi_agent_same") in loaded
     assert ("t_zero_tok", "multi_agent_same") not in loaded
+
+
+def test_window_guard_preserves_parallel_call_pairs_and_original_history() -> None:
+    from evals.window import trim_history
+
+    from stratum.ai import LLMMessage
+    from stratum.context import estimate_context_tokens
+
+    first = ToolCallContent(id="first", name="read", arguments={"path": "one"})
+    second = ToolCallContent(id="second", name="read", arguments={"path": "two"})
+    instruction = UserMessage(content="Keep the original goal")
+    step = AssistantMessage((first, second), "faux", "window", "faux", stop_reason="tool_use")
+    large = ToolResultMessage(first.id, first.name, (TextContent(text="large log" * 1000),))
+    small = ToolResultMessage(second.id, second.name, (TextContent(text="diagnostic"),))
+    messages: list[LLMMessage] = [instruction, AssistantMessage((TextContent(text="old" * 700),), "faux", "window", "faux"), step, large, small]
+    projected = trim_history(messages, 150)
+    assert projected[:2] == [instruction, step] and projected[-1] == small
+    assert [msg.tool_call_id for msg in projected if isinstance(msg, ToolResultMessage)] == [first.id, second.id]
+    assert estimate_context_tokens(projected) <= 150
+    assert messages[3] is large and "large log" in messages[3].text

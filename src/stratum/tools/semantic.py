@@ -14,6 +14,7 @@ from .base import resolve_path, truncate_output
 
 class RepoMapTool:
     name = "repo_map"
+    side_effect = "read_only"
     description = (
         "Generate a compact PageRank-ranked repository symbol map within a token budget. "
         "Optionally pass focus_files to prioritize related modules."
@@ -73,6 +74,7 @@ class RepoMapTool:
 
 class SymbolOutlineTool:
     name = "symbol_outline"
+    side_effect = "read_only"
     description = (
         "List classes, interfaces, structs, traits, functions, and methods with line ranges "
         "in a supported source file (Python, TypeScript/JavaScript, Go, Rust, Java, C/C++)."
@@ -116,6 +118,7 @@ class SymbolOutlineTool:
 
 class FindReferencesTool:
     name = "find_references"
+    side_effect = "read_only"
     description = (
         "Find definitions and cross-file references for a symbol name across the repository "
         "(Python, TypeScript/JavaScript, Go, Rust, Java, C/C++)."

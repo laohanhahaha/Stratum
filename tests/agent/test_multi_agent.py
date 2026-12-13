@@ -10,6 +10,8 @@ import pytest
 from stratum.agent import (
     DELEGATION_TOOL_NAMES,
     AgentSession,
+    BaseHarnessHook,
+    BeforeToolCallResult,
     SubagentOrchestrator,
     SubagentTaskSpec,
     default_scout_model_for,
@@ -28,6 +30,7 @@ from stratum.ai import (
     resolve_model,
 )
 from stratum.policy import WorkspacePolicyGuard
+from stratum.profiles.coding_roles import coding_role_registry
 from stratum.recovery import CheckpointManager
 from stratum.session import SessionManager
 from stratum.tools import attach_multi_agent, create_default_tools
@@ -298,7 +301,7 @@ async def test_subagent_respects_shared_cancel_event(tmp_path: Path) -> None:
         )
 
     parent, _ = _make_parent_agent(tmp_path, _handler)
-    orch = SubagentOrchestrator(parent)
+    orch = SubagentOrchestrator(parent, role_registry=coding_role_registry())
     cancel = asyncio.Event()
     cancel.set()
 
@@ -395,7 +398,7 @@ async def test_subagent_budget_exceeded_recovers_partial_findings(tmp_path: Path
         )
 
     parent, _ = _make_parent_agent(tmp_path, _always_tool_handler)
-    orch = SubagentOrchestrator(parent)
+    orch = SubagentOrchestrator(parent, role_registry=coding_role_registry())
 
     rec = await orch.run_task(SubagentTaskSpec(role="explorer", task="Find the marker", max_turns=1))
     assert rec.status == "budget_exceeded"
@@ -424,7 +427,7 @@ async def test_subagent_budget_exceeded_recovers_findings_even_with_pre_tool_cha
         )
 
     parent, _ = _make_parent_agent(tmp_path, _chatty_tool_handler)
-    orch = SubagentOrchestrator(parent)
+    orch = SubagentOrchestrator(parent, role_registry=coding_role_registry())
 
     rec = await orch.run_task(SubagentTaskSpec(role="explorer", task="Find the marker", max_turns=1))
     assert rec.status == "budget_exceeded"
@@ -432,3 +435,143 @@ async def test_subagent_budget_exceeded_recovers_findings_even_with_pre_tool_cha
     assert "[PARTIAL FALLBACK:" in rec.summary
     assert "SECRET_BUG_MARKER = 99" in rec.summary
     assert "Last assistant note:" in rec.summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["parent", "child"])
+@pytest.mark.parametrize("mode", ["late_veto", "prepare_failure", "write_success"])
+async def test_parent_and_child_share_identical_write_lifecycle_ordering(
+    tmp_path: Path,
+    target: str,
+    mode: str,
+) -> None:
+    """Both parent and mutating child agents run before_tool -> on_tool_allowed (with undo) -> execute."""
+    file_path = tmp_path / "target.py"
+    file_path.write_text("VALUE = 1\n", encoding="utf-8")
+
+    class LateGateHook(BaseHarnessHook):
+        name = "late_gate"
+        priority = 200  # Deliberately runs after PolicyHook (10) and CheckpointHook (30)
+
+        async def before_tool(
+            self,
+            assistant_msg: AssistantMessage,
+            tool_call: ToolCallContent,
+        ) -> BeforeToolCallResult | None:
+            if mode == "late_veto" and tool_call.name == "edit":
+                return BeforeToolCallResult.deny("Late gate rejected edit")
+            return None
+
+        async def on_tool_allowed(
+            self,
+            assistant_msg: AssistantMessage,
+            tool_call: ToolCallContent,
+        ) -> None:
+            if mode == "prepare_failure" and tool_call.name == "edit":
+                raise RuntimeError("Preparation step failed after checkpoint")
+            return None
+
+    def _handler(req: LLMRequest, _idx: int) -> AssistantMessage:
+        sys_text = req.system_blocks[0].text if req.system_blocks else ""
+        last_msg = req.messages[-1] if req.messages else None
+        usage = compute_usage(input_tokens=60, output_tokens=15)
+
+        if "Coder subagent" in sys_text:
+            if isinstance(last_msg, UserMessage):
+                return AssistantMessage(
+                    content=(
+                        ToolCallContent(
+                            id="child_edit",
+                            name="edit",
+                            arguments={"path": "target.py", "old_text": "VALUE = 1", "new_text": "VALUE = 2"},
+                        ),
+                    ),
+                    provider="faux",
+                    model="multi-test",
+                    api="faux",
+                    usage=usage,
+                    stop_reason="tool_use",
+                )
+            return AssistantMessage(
+                content=(TextContent(text="Child finished."),),
+                provider="faux",
+                model="multi-test",
+                api="faux",
+                usage=usage,
+                stop_reason="stop",
+            )
+
+        if target == "parent":
+            if isinstance(last_msg, UserMessage):
+                return AssistantMessage(
+                    content=(
+                        ToolCallContent(
+                            id="parent_edit",
+                            name="edit",
+                            arguments={"path": "target.py", "old_text": "VALUE = 1", "new_text": "VALUE = 2"},
+                        ),
+                    ),
+                    provider="faux",
+                    model="multi-test",
+                    api="faux",
+                    usage=usage,
+                    stop_reason="tool_use",
+                )
+            return AssistantMessage(
+                content=(TextContent(text="Parent finished."),),
+                provider="faux",
+                model="multi-test",
+                api="faux",
+                usage=usage,
+                stop_reason="stop",
+            )
+
+        if isinstance(last_msg, UserMessage):
+            return AssistantMessage(
+                content=(
+                    ToolCallContent(
+                        id="delegate_coder",
+                        name="delegate_task",
+                        arguments={"role": "coder", "task": "Change VALUE to 2 in target.py"},
+                    ),
+                ),
+                provider="faux",
+                model="multi-test",
+                api="faux",
+                usage=usage,
+                stop_reason="tool_use",
+            )
+        return AssistantMessage(
+            content=(TextContent(text="Coordinator finished."),),
+            provider="faux",
+            model="multi-test",
+            api="faux",
+            usage=usage,
+            stop_reason="stop",
+        )
+
+    parent, ckpt = _make_parent_agent(tmp_path, _handler)
+    baseline = parent.session.append_message(UserMessage(content="baseline anchor"))
+    if target == "parent" and mode in ("late_veto", "prepare_failure"):
+        parent.add_hook(LateGateHook())
+    if target == "child":
+        attach_multi_agent(
+            parent,
+            child_hooks_factory=(
+                lambda spec: [LateGateHook()]
+                if (spec.can_mutate_workspace and mode in ("late_veto", "prepare_failure"))
+                else []
+            ),
+        )
+
+    await parent.prompt("Update target.py").result()
+
+    if mode in ("late_veto", "prepare_failure"):
+        assert file_path.read_text(encoding="utf-8") == "VALUE = 1\n"
+        assert len(ckpt.records) == 0
+    else:
+        assert file_path.read_text(encoding="utf-8") == "VALUE = 2\n"
+        assert len(ckpt.records) == 1
+        rb = parent.rollback(baseline.id)
+        assert "target.py" in rb.restored_files
+        assert file_path.read_text(encoding="utf-8") == "VALUE = 1\n"

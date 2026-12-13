@@ -13,6 +13,7 @@ from .base import truncate_output
 
 class SkillLoadTool:
     name = "skill_load"
+    side_effect = "read_only"
     description = (
         "Load the full Level 2 instructions for a discovered Skill by name, along with its list "
         "of bundled Level 3 resource files (references, templates, scripts)."
@@ -80,6 +81,7 @@ class SkillLoadTool:
 
 class SkillReadResourceTool:
     name = "skill_read_resource"
+    side_effect = "read_only"
     description = (
         "Read a bundled Level 3 resource file (e.g. 'references/checklist.md') belonging to a Skill. "
         "Access is strictly confined inside the skill's directory."

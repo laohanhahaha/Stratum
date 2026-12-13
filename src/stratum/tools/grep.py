@@ -19,6 +19,7 @@ SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_ca
 
 class GrepTool:
     name = "grep"
+    side_effect = "read_only"
     description = "Search file contents by regex pattern. Returns file:line:text matches."
     parameters: ClassVar[dict[str, Any]] = {
         "type": "object",

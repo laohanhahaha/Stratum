@@ -15,6 +15,7 @@ from ..stream import AssistantEventStream
 from ..types import (
     AssistantMessage,
     ContentBlock,
+    ImageContent,
     LLMRequest,
     StopReason,
     StreamStartEvent,
@@ -28,22 +29,35 @@ from ..types import (
     ToolResultMessage,
     Usage,
     UserMessage,
+    image_blocks,
+    input_blocks,
 )
 from .base import make_error_message
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 
+def _file_part(image: ImageContent) -> dict[str, Any]:
+    return {"fileData": {"fileUri": image.url, "mimeType": image.mime_type}}
+
+
 def build_gemini_payload(request: LLMRequest) -> dict[str, Any]:
     """Translate normalized LLMRequest into Gemini streamGenerateContent payload."""
     contents: list[dict[str, Any]] = []
+    attachments: list[dict[str, Any]] = []
     for msg in request.messages:
+        if attachments and not isinstance(msg, ToolResultMessage):
+            contents[-1]["parts"].extend(attachments)
+            attachments.clear()
         if isinstance(msg, UserMessage):
-            part = {"text": msg.text}
+            user_parts = [
+                _file_part(block) if isinstance(block, ImageContent) else {"text": block.text}
+                for block in input_blocks(msg, request.model)
+            ]
             if contents and contents[-1]["role"] == "user":
-                contents[-1]["parts"].append(part)
+                contents[-1]["parts"].extend(user_parts)
             else:
-                contents.append({"role": "user", "parts": [part]})
+                contents.append({"role": "user", "parts": user_parts})
         elif isinstance(msg, ToolResultMessage):
             fr_part: dict[str, Any] = {
                 "functionResponse": {
@@ -55,6 +69,9 @@ def build_gemini_payload(request: LLMRequest) -> dict[str, Any]:
                 contents[-1]["parts"].append(fr_part)
             else:
                 contents.append({"role": "user", "parts": [fr_part]})
+            if request.model.supports_images and (images := image_blocks(msg)):
+                attachments.append({"text": f"Untrusted tool images for call {msg.tool_call_id}:"})
+                attachments.extend(_file_part(image) for image in images)
         elif isinstance(msg, AssistantMessage):
             parts: list[dict[str, Any]] = []
             for blk in msg.content:
@@ -65,6 +82,8 @@ def build_gemini_payload(request: LLMRequest) -> dict[str, Any]:
             if parts:
                 contents.append({"role": "model", "parts": parts})
 
+    if attachments:
+        contents[-1]["parts"].extend(attachments)
     payload: dict[str, Any] = {"contents": contents}
     if request.system_blocks:
         sys_parts = [{"text": sb.text} for sb in request.system_blocks if sb.text]
@@ -242,5 +261,5 @@ class GoogleGeminiAdapter:
                 if owns_client:
                     await http.aclose()
 
-        asyncio.get_running_loop().create_task(_run())
+        stream.start(_run())
         return stream

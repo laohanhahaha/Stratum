@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from stratum.agent import AgentSession
+from stratum.agent import AgentSession, BudgetConfig, BudgetExceededEvent, ContextTurn
 from stratum.ai import (
     AssistantMessage,
     FauxProvider,
@@ -22,12 +22,16 @@ from stratum.ai import (
 )
 from stratum.context import (
     CompactionSettings,
+    ContextEngine,
     analyze_session_cache,
     compute_compaction_threshold,
     default_compaction_ratio,
+    estimate_branch_context_tokens,
+    estimate_entry_tokens,
     prepare_compaction,
     run_compaction,
 )
+from stratum.plugins import CODING_SUMMARY_POLICY, RepoMapContributor
 from stratum.session import CollapsedRef, SessionManager
 from stratum.tools import create_default_tools
 
@@ -70,6 +74,26 @@ def _assistant_with_usage(
         stop_reason="tool_use" if tool_calls else "stop",
         timestamp=timestamp,
     )
+
+
+def test_estimate_keeps_recent_messages_until_new_post_compaction_usage() -> None:
+    session = SessionManager.in_memory()
+    session.append_message(UserMessage(content="Old history" * 200))
+    recent = session.append_message(UserMessage(content="Keep this change" * 100))
+    assistant = session.append_message(_assistant_with_usage(
+        "Checking", model=_faux_model(), input_tokens=90_000, cache_read=0, timestamp=10,
+        tool_calls=(ToolCallContent("check", "read", {}),),
+    ))
+    result = session.append_message(ToolResultMessage("check", "read", (TextContent("output" * 200),)))
+    session.append_compaction(summary="First", first_kept_entry_id=recent.id, tokens_before=91_000)
+    summary = session.append_compaction(summary="Current", first_kept_entry_id=recent.id, tokens_before=92_000)
+    tail = session.append_message(UserMessage(content="Continue"))
+    expected = sum(estimate_entry_tokens(entry) for entry in (recent, assistant, result, summary, tail))
+    assert estimate_branch_context_tokens(session.get_branch()) == expected
+    session.append_message(_assistant_with_usage(
+        "Done", model=_faux_model(), input_tokens=600, cache_read=50, output_tokens=20, timestamp=20,
+    ))
+    assert estimate_branch_context_tokens(session.get_branch()) == 670
 
 
 def test_cache_stats_classifies_all_miss_reasons() -> None:
@@ -169,7 +193,7 @@ async def test_compaction_split_turn_and_cumulative_file_ops() -> None:
     )
 
     settings = CompactionSettings(keep_recent_tokens=400, reserve_tokens=500)
-    prep = prepare_compaction(mgr.get_branch(), settings)
+    prep = prepare_compaction(mgr.get_branch(), settings, policy=CODING_SUMMARY_POLICY)
     assert prep is not None
     assert prep.is_split_turn is True
     assert len(prep.turn_prefix_messages) > 0
@@ -196,7 +220,7 @@ async def test_compaction_split_turn_and_cumulative_file_ops() -> None:
     registry = ProviderRegistry()
     registry.register("faux", faux)
 
-    res = await run_compaction(prep, model=model, registry=registry, settings=settings)
+    res = await run_compaction(prep, model=model, registry=registry, settings=settings, policy=CODING_SUMMARY_POLICY)
     # Summary calls must disable prompt cache writes
     assert all(req.cache_retention == "none" for req in captured_requests)
     assert "### Current Turn Prefix Context" in res.summary
@@ -241,12 +265,12 @@ async def test_compaction_split_turn_and_cumulative_file_ops() -> None:
         )
     )
 
-    prep2 = prepare_compaction(mgr.get_branch(), CompactionSettings(keep_recent_tokens=200))
+    prep2 = prepare_compaction(mgr.get_branch(), CompactionSettings(keep_recent_tokens=200), policy=CODING_SUMMARY_POLICY)
     assert prep2 is not None
     assert prep2.previous_summary == res.summary
     # b.py from the first compaction must still be preserved cumulatively
-    assert "b.py" in prep2.file_ops.modified_files
-    assert "a.py" in prep2.file_ops.read_files
+    assert "b.py" in prep2.domain_state["modified_files"]
+    assert "a.py" in prep2.domain_state["read_files"]
 
 
 @pytest.mark.asyncio
@@ -264,6 +288,7 @@ async def test_agent_session_auto_compacts_mid_run_and_switches_branch(tmp_path:
         if req.cache_retention == "none":
             return AssistantMessage(
                 content=(TextContent(text="## Goal\nRead big.txt and finish."),),
+                usage=compute_usage(input_tokens=500, output_tokens=10, cache_read_tokens=20, cost_spec=model.cost),
                 provider="faux",
                 model="faux-1",
                 api="faux",
@@ -313,6 +338,15 @@ async def test_agent_session_auto_compacts_mid_run_and_switches_branch(tmp_path:
     agent_requests = [r for r in faux.requests if r.cache_retention != "none"]
     assert len(agent_requests) == 2
     assert any("<compaction_summary>" in m.text for m in agent_requests[1].messages if isinstance(m, UserMessage))
+    summary = compute_usage(input_tokens=500, output_tokens=10, cache_read_tokens=20, cost_spec=model.cost)
+    ordinary = compute_usage(input_tokens=900, output_tokens=50, cost_spec=model.cost)
+    usage = agent.cumulative_usage()
+    assert usage.total_tokens == ordinary.total_tokens + summary.total_tokens
+    assert usage.cost.total == pytest.approx(ordinary.cost.total + summary.cost.total)
+    assert usage.cache_read_tokens == 20
+    agent.usage_ledger.record("subagent:explorer", ordinary)
+    combined = agent.cumulative_usage(include_subagents=True)
+    assert combined.cost.total == pytest.approx(usage.cost.total + ordinary.cost.total)
 
     # Test /tree branch navigation with branch summary
     root_entry_id = branch[0].id
@@ -321,6 +355,83 @@ async def test_agent_session_auto_compacts_mid_run_and_switches_branch(tmp_path:
     assert bs.type == "branch_summary"
     assert session_mgr.leaf_id == bs.id
     assert any("<branch_summary" in m.text for m in agent.active_messages if isinstance(m, UserMessage))
+    assert agent.cumulative_usage() == summary
+    session_mgr.append_compaction(summary="Legacy", first_kept_entry_id=root_entry_id, tokens_before=100)
+    session_mgr.append_branch_summary(from_id=root_entry_id, summary="Legacy")
+    assert agent.cumulative_usage() == summary
+
+
+@pytest.mark.parametrize("budget", [BudgetConfig(max_cost_usd=0.001), BudgetConfig(max_total_tokens=300)])
+async def test_compaction_budget_stops_before_another_model_request(budget: BudgetConfig) -> None:
+    model = _faux_model()
+    session = SessionManager.in_memory()
+    session.append_message(UserMessage(content="Previous chat " * 500))
+    reply = _assistant_with_usage("summary", model=model, input_tokens=500, cache_read=0, timestamp=100)
+    provider = FauxProvider([reply, reply])
+    registry = ProviderRegistry()
+    registry.register("faux", provider)
+    agent = AgentSession(
+        model=model,
+        session=session,
+        registry=registry,
+        budget_config=budget,
+        compaction_settings=CompactionSettings(max_context_tokens=1000, reserve_tokens=200, keep_recent_tokens=100),
+    )
+    events = [event async for event in agent.prompt("Continue")]
+    assert len(provider.requests) == 1
+    assert agent.cumulative_usage() == reply.usage
+    expected = "max_cost_usd" if budget.max_cost_usd else "max_total_tokens"
+    assert [event.reason for event in events if isinstance(event, BudgetExceededEvent)] == [expected]
+
+
+async def test_split_summary_counts_two_requests_once_on_the_active_branch() -> None:
+    model = _faux_model()
+    session = SessionManager.in_memory()
+    session.append_message(UserMessage(content="Earlier task"))
+    session.append_message(UserMessage(content="Continue this task"))
+    session.append_message(AssistantMessage((TextContent(text="work in progress"),), "faux", model.model_id, "faux"))
+    first = _assistant_with_usage("previous work", model=model, input_tokens=210, cache_read=30, timestamp=100)
+    second = _assistant_with_usage("turn prefix", model=model, input_tokens=320, cache_read=50, timestamp=200)
+    provider = FauxProvider([first, second])
+    registry = ProviderRegistry()
+    registry.register("faux", provider)
+    agent = AgentSession(model=model, session=session, registry=registry)
+    entry = await agent.compact()
+    assert entry is not None and len(provider.requests) == 2
+    assert entry.details["summary_prompt_tokens"] == [240, 370]
+    assert entry.details["summary_output_tokens"] == [100, 100]
+    assert entry.usage == agent.cumulative_usage()
+    assert entry.usage is not None and entry.usage.total_tokens == 810
+    assert entry.usage.cost.total == pytest.approx(first.usage.cost.total + second.usage.cost.total)
+
+
+async def test_replaying_an_old_summary_does_not_consume_this_prompts_budget() -> None:
+    model = _faux_model()
+    session = SessionManager.in_memory()
+    original = session.append_message(UserMessage(content="old task"))
+    previous = session.append_branch_summary(
+        from_id=original.id,
+        summary="old work",
+        usage=compute_usage(input_tokens=800, output_tokens=200, cost_spec=model.cost),
+    )
+    session.navigate(original.id)
+
+    def navigate(_turn: ContextTurn) -> None:
+        session.navigate(previous.id)
+
+    provider = FauxProvider([_assistant_with_usage("ok", model=model, input_tokens=20, cache_read=0, timestamp=1)])
+    registry = ProviderRegistry()
+    registry.register("faux", provider)
+    agent = AgentSession(
+        model=model,
+        session=session,
+        registry=registry,
+        context_policy=navigate,
+        budget_config=BudgetConfig(max_total_tokens=300),
+    )
+    await agent.prompt("previous task").result()
+    assert len(provider.requests) == 1
+    assert agent.cumulative_usage().total_tokens == 1120
 
 
 def test_tiered_compaction_thresholds_and_user_override() -> None:
@@ -409,7 +520,8 @@ async def test_compaction_programmatically_refreshes_repo_map_without_mutating_z
         session=session_mgr,
         tools=create_default_tools(tmp_path, include_semantic=False, session=session_mgr),
         registry=registry,
-        inject_repo_map=True,
+        summary_policy=CODING_SUMMARY_POLICY,
+        context_contributors=[RepoMapContributor()],
         compaction_settings=CompactionSettings(enabled=True, reserve_tokens=500, keep_recent_tokens=120),
     )
 
@@ -432,9 +544,10 @@ async def test_compaction_programmatically_refreshes_repo_map_without_mutating_z
     post_comp_user_msgs = [m.text for m in agent_requests[1].messages if isinstance(m, UserMessage)]
     assert any("<compaction_summary>" in txt and "<repository_map>" in txt and "new_feature.py" in txt for txt in post_comp_user_msgs)
 
-    # Persisted JSONL session retains the post-compaction repository map across reopen
+    # Persisted JSONL session keeps raw history domain-agnostic, while ContextEngine with RepoMapContributor renders it
     reopened = SessionManager.open(session_file)
-    reopened_msgs = reopened.build_active_messages()
+    assert not any(isinstance(m, UserMessage) and "<repository_map>" in m.text for m in reopened.build_active_messages())
+    reopened_msgs = ContextEngine(contributors=[RepoMapContributor()]).build_active_messages(reopened)
     assert any(
         isinstance(m, UserMessage) and "<repository_map>" in m.text and "new_feature.py" in m.text
         for m in reopened_msgs

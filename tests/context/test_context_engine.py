@@ -5,6 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from evals.legacy_masking import (
+    MaskingPolicy,
+    compute_breakeven_reclaim_tokens,
+    plan_epoch_collapse,
+    resolve_cache_ttl_ms,
+)
 
 from stratum.agent import AgentSession
 from stratum.ai import (
@@ -20,14 +26,13 @@ from stratum.ai import (
     UserMessage,
 )
 from stratum.context import (
-    FileOperations,
     FileVersionTracker,
-    MaskingPolicy,
     PrefixLayoutConfig,
-    compute_breakeven_reclaim_tokens,
     compute_prefix_fingerprint,
-    plan_epoch_collapse,
-    resolve_cache_ttl_ms,
+)
+from stratum.plugins import (
+    FileOperations,
+    RepoMapContributor,
     validate_and_repair_summary,
 )
 from stratum.session import SessionManager
@@ -211,8 +216,7 @@ async def test_prefix_byte_stability_across_non_epoch_turns(tmp_path: Path) -> N
         session=SessionManager.in_memory(str(tmp_path)),
         tools=create_default_tools(tmp_path, include_semantic=True, enable_diagnostics=True),
         registry=registry,
-        inject_repo_map=True,
-        masking_policy=MaskingPolicy(epoch_reclaim_threshold_tokens=50_000),  # stay in single Epoch
+        context_contributors=[RepoMapContributor()],
         prefix_config=PrefixLayoutConfig(cache_aware=True, cache_retention="short"),
     )
 

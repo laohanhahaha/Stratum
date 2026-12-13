@@ -16,6 +16,7 @@ from ..types import (
     AssistantMessage,
     CacheBreakpoint,
     ContentBlock,
+    ImageContent,
     LLMRequest,
     StopReason,
     StreamStartEvent,
@@ -29,6 +30,8 @@ from ..types import (
     ToolCallStartEvent,
     ToolResultMessage,
     UserMessage,
+    image_blocks,
+    input_blocks,
 )
 from .base import make_error_message
 
@@ -43,6 +46,14 @@ def _cache_control_for(bp: CacheBreakpoint | None, *, retention: str) -> dict[st
     if bp.ttl == "long" or retention == "long":
         ctrl["ttl"] = "1h"
     return ctrl
+
+
+def _input_content(msg: UserMessage | ToolResultMessage, request: LLMRequest) -> list[dict[str, Any]]:
+    return [
+        {"type": "image", "source": {"type": "url", "url": block.url}}
+        if isinstance(block, ImageContent) else block.to_dict()
+        for block in input_blocks(msg, request.model)
+    ]
 
 
 def build_anthropic_payload(request: LLMRequest) -> dict[str, Any]:
@@ -60,20 +71,20 @@ def build_anthropic_payload(request: LLMRequest) -> dict[str, Any]:
     messages: list[dict[str, Any]] = []
     for msg in request.messages:
         if isinstance(msg, UserMessage):
-            content_block: dict[str, Any] = {"type": "text", "text": msg.text}
+            content = _input_content(msg, request)
             ctrl = _cache_control_for(msg.cache_breakpoint, retention=request.cache_retention)
             if ctrl is not None:
-                content_block["cache_control"] = ctrl
+                content[-1]["cache_control"] = ctrl
             # Merge adjacent user messages as Anthropic requires alternating roles
             if messages and messages[-1]["role"] == "user":
-                messages[-1]["content"].append(content_block)
+                messages[-1]["content"].extend(content)
             else:
-                messages.append({"role": "user", "content": [content_block]})
+                messages.append({"role": "user", "content": content})
         elif isinstance(msg, ToolResultMessage):
             tr_block: dict[str, Any] = {
                 "type": "tool_result",
                 "tool_use_id": msg.tool_call_id,
-                "content": msg.text,
+                "content": _input_content(msg, request) if request.model.supports_images and image_blocks(msg) else msg.text,
             }
             if msg.is_error:
                 tr_block["is_error"] = True
@@ -329,5 +340,5 @@ class AnthropicMessagesAdapter:
                 if owns_client:
                     await http.aclose()
 
-        asyncio.get_running_loop().create_task(_run())
+        stream.start(_run())
         return stream

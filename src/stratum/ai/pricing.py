@@ -9,6 +9,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "openai/gpt-4.1": ModelSpec(
         provider="openai",
         model_id="gpt-4.1",
+        supports_images=True,
         api="openai-responses",
         context_window=1_047_576,
         max_output_tokens=32_768,
@@ -17,6 +18,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "openai/gpt-4.1-mini": ModelSpec(
         provider="openai",
         model_id="gpt-4.1-mini",
+        supports_images=True,
         api="openai-responses",
         context_window=1_047_576,
         max_output_tokens=32_768,
@@ -25,6 +27,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "openai/gpt-4o": ModelSpec(
         provider="openai",
         model_id="gpt-4o",
+        supports_images=True,
         api="openai-completions",
         context_window=128_000,
         max_output_tokens=16_384,
@@ -73,6 +76,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "anthropic/claude-sonnet-4-5": ModelSpec(
         provider="anthropic",
         model_id="claude-sonnet-4-5",
+        supports_images=True,
         api="anthropic-messages",
         context_window=200_000,
         max_output_tokens=16_384,
@@ -83,6 +87,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "anthropic/claude-haiku-4-5": ModelSpec(
         provider="anthropic",
         model_id="claude-haiku-4-5",
+        supports_images=True,
         api="anthropic-messages",
         context_window=200_000,
         max_output_tokens=8_192,
@@ -93,6 +98,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "google/gemini-2.5-pro": ModelSpec(
         provider="google",
         model_id="gemini-2.5-pro",
+        supports_images=True,
         api="google-genai",
         context_window=1_048_576,
         max_output_tokens=65_536,
@@ -102,6 +108,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "google/gemini-2.5-flash": ModelSpec(
         provider="google",
         model_id="gemini-2.5-flash",
+        supports_images=True,
         api="google-genai",
         context_window=1_048_576,
         max_output_tokens=65_536,
@@ -150,6 +157,8 @@ def resolve_model(
 
     if model_key in MODEL_CATALOG:
         base = MODEL_CATALOG[model_key]
+        if base.provider == "deepseek" and api == "openai-responses" and base_url is None:
+            base_url = "https://api.deepseek.com"
         return ModelSpec(
             provider=base.provider,
             model_id=base.model_id,
@@ -160,6 +169,7 @@ def resolve_model(
             base_url=base_url if base_url is not None else base.base_url,
             supports_reasoning=base.supports_reasoning,
             supports_cache_control=base.supports_cache_control,
+            supports_images=base.supports_images,
         )
 
     provider, sep, model_id = model_key.partition("/")

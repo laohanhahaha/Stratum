@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -13,6 +14,9 @@ from stratum.agent import (
     AgentSession,
     AgentToolResult,
     BeforeToolCallResult,
+    BudgetConfig,
+    BudgetExceededEvent,
+    TraceRecorder,
     run_agent_loop,
 )
 from stratum.ai import (
@@ -24,9 +28,12 @@ from stratum.ai import (
     TextContent,
     ToolCallContent,
     ToolResultMessage,
+    Usage,
     UserMessage,
     compute_usage,
 )
+from stratum.ai.retry import RetryConfig
+from stratum.context import CompactionSettings
 from stratum.session import SessionManager
 from stratum.tools import create_default_tools
 
@@ -38,6 +45,56 @@ def _faux_model() -> ModelSpec:
         api="faux",
         cost=ModelCost(input=1.0, output=2.0, cache_read=0.1, cache_write=1.0),
     )
+
+
+@pytest.mark.parametrize("measured", [False, True])
+async def test_guarded_retry_skips_small_window_and_caps_next_fallback(measured: bool) -> None:
+    primary = _faux_model()
+    small = replace(primary, model_id="small", context_window=32_768)
+    compatible = replace(primary, model_id="compatible", context_window=65_536, max_output_tokens=1_024)
+    provider = FauxProvider([
+        AssistantMessage((), "faux", primary.model_id, "faux", stop_reason="error", error_message="HTTP 503"),
+        AssistantMessage((TextContent("ok"),), "faux", compatible.model_id, "faux"),
+    ])
+    registry = ProviderRegistry()
+    registry.register("faux", provider)
+    trace = TraceRecorder()
+    agent = AgentSession(
+        model=primary, registry=registry, trace=trace, retry_config=RetryConfig(max_retries=0),
+        fallback_models=(small, compatible), compaction_settings=CompactionSettings(guard_window=True),
+    )
+    if measured:
+        agent.session.append_message(AssistantMessage((), "faux", primary.model_id, "faux", usage=Usage(input_tokens=36_000)))
+    try:
+        result = await agent.prompt("continue" if measured else "x" * 144_000).result()
+        assert result[-1].text == "ok"
+        assert [request.model for request in provider.requests] == [primary, compatible]
+        assert [request.max_output_tokens for request in provider.requests] == [8_192, 1_024]
+        switches = [span for span in trace.spans if span.kind == "retry_attempt"]
+        assert [span.attributes["next_model"] for span in switches] == [compatible.key]
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+async def test_retry_with_only_an_undersized_fallback_keeps_the_original_error_when_guarded(guarded: bool) -> None:
+    primary = _faux_model()
+    small = replace(primary, model_id="small", context_window=32_768)
+    error = AssistantMessage((), "faux", primary.model_id, "faux", stop_reason="error", error_message="HTTP 503")
+    fallback = AssistantMessage((TextContent("ok"),), "faux", small.model_id, "faux")
+    provider = FauxProvider([error, fallback])
+    registry = ProviderRegistry()
+    registry.register("faux", provider)
+    agent = AgentSession(
+        model=primary, registry=registry, retry_config=RetryConfig(max_retries=0),
+        fallback_models=(small,), compaction_settings=CompactionSettings(guard_window=guarded),
+    )
+    try:
+        result = await agent.prompt("x" * 144_000).result()
+        assert result[-1] == (error if guarded else fallback)
+        assert len(provider.requests) == (1 if guarded else 2)
+    finally:
+        await agent.aclose()
 
 
 @pytest.mark.asyncio
@@ -152,6 +209,39 @@ class _SlowEchoTool:
         return AgentToolResult.text(f"done:{args['label']}")
 
 
+@pytest.mark.parametrize("limit", [None, 2])
+async def test_default_session_runs_until_done_and_respects_explicit_turn_budget(limit: int | None) -> None:
+    model = _faux_model()
+    responses = [
+        AssistantMessage(
+            (ToolCallContent(str(index), "slow_echo", {"label": str(index)}),),
+            model.provider, model.model_id, model.api, stop_reason="tool_use",
+        )
+        for index in range(120)
+    ]
+    responses.append(AssistantMessage((TextContent("finished"),), model.provider, model.model_id, model.api))
+    provider = FauxProvider(responses)
+    registry = ProviderRegistry()
+    registry.register("faux", provider)
+    if limit is None:
+        agent = AgentSession(model=model, tools=[_SlowEchoTool()], registry=registry)
+    else:
+        agent = AgentSession(
+            model=model, tools=[_SlowEchoTool()], registry=registry,
+            max_turns=limit, budget_config=BudgetConfig(max_tool_calls=10),
+        )
+    stream = agent.prompt("Continue until finished")
+    async with asyncio.timeout(10):
+        stops = [event.reason async for event in stream if isinstance(event, BudgetExceededEvent)]
+        messages = await stream.result()
+    assert len(provider.requests) == (limit or 121)
+    assert stops == ([] if limit is None else ["max_turns"])
+    if limit is None:
+        assert messages[-1].text == "finished"
+        assert BudgetConfig().max_turns is None
+        assert AgentLoopConfig(model=model).max_turns is None
+
+
 @pytest.mark.asyncio
 async def test_parallel_tool_execution_preserves_order_and_supports_blocking() -> None:
     model = _faux_model()
@@ -214,4 +304,55 @@ async def test_write_and_bash_tools(tmp_path: Path) -> None:
     bash_res = await tools["bash"].execute({"command": "python sub/hello.py"})
     assert not bash_res.is_error
     assert "ok" in bash_res.content[0].text
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_stopping_mid_tool_preserves_pairs_for_followup_and_reopen(tmp_path: Path, parallel: bool) -> None:
+    started = asyncio.Event()
+    executed: list[str] = []
+
+    class InterruptedEcho(_SlowEchoTool):
+        async def execute(self, args: dict[str, Any], *, cancel_event: asyncio.Event | None = None) -> AgentToolResult:
+            label = args["label"]
+            executed.append(label)
+            if label == "pending":
+                started.set()
+                await asyncio.Event().wait()
+            return AgentToolResult.text(f"done:{label}")
+
+    labels = ("finished", "pending", "last")
+    provider = FauxProvider([
+        AssistantMessage(
+            tuple(ToolCallContent(label, "slow_echo", {"label": label}) for label in labels),
+            "faux", "faux-coder", "faux", stop_reason="tool_use",
+        ),
+        AssistantMessage((TextContent("resumed"),), "faux", "faux-coder", "faux"),
+    ])
+    registry = ProviderRegistry()
+    registry.register("faux", provider)
+    path = tmp_path / "session.jsonl"
+    agent = AgentSession(
+        model=_faux_model(), tools=[InterruptedEcho()], registry=registry, session=SessionManager.create(str(tmp_path), path),
+        tool_execution_mode="parallel" if parallel else "sequential", compaction_settings=CompactionSettings(guard_window=True),
+    )
+    async with asyncio.timeout(3):
+        stream = agent.prompt("run")
+        await started.wait()
+        await stream.aclose()
+        with pytest.raises(asyncio.CancelledError):
+            await stream.result()
+        assert len(provider.requests) == 1
+        assert SessionManager.open(path).build_active_messages() == agent.active_messages
+        await agent.prompt("continue").result()
+    await agent.aclose()
+    messages = provider.requests[1].messages
+    results = [message for message in messages if isinstance(message, ToolResultMessage)]
+    assert [result.tool_call_id for result in results] == list(labels)
+    assert results[0].text == "done:finished"
+    assert results[1].is_error and results[1].details["cancelled"]
+    assert messages[-1].text == "continue"
+    if parallel:
+        assert results[2].text == "done:last"
+    else:
+        assert "last" not in executed and results[2].is_error
 
