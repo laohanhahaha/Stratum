@@ -119,7 +119,7 @@ def build_completions_payload(request: LLMRequest) -> dict[str, Any]:
                 {
                     "role": "tool",
                     "tool_call_id": msg.tool_call_id,
-                    "content": msg.text,
+                    "content": "\n".join(block.text for block in input_blocks(msg, request.model)),
                 }
             )
 

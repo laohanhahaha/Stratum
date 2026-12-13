@@ -84,7 +84,7 @@ def test_multi_agent_replacement_and_removal_clean_up_owned_resources(tmp_path: 
     session.replace_hook(replacement)
     assert first.orchestrator is None
     assert all(tool not in session.tools for tool in old_tools)
-    assert [tool.name for tool in session.tools] == ["read", "delegate_task", "delegate_parallel"]
+    assert [tool.name for tool in session.tools] == ["read", "delegate_task", "delegate_parallel", "background_job"]
     assert session.static_system_prompt == "Base\n\nKeep this"
     assert session.system_blocks[0].text == session.static_system_prompt
     assert session.remove_hook("multi_agent")

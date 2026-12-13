@@ -9,9 +9,9 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from stratum.ai.pricing import MODEL_CATALOG
 from stratum.ai.types import AssistantMessage, ModelSpec, ToolResultMessage
@@ -21,6 +21,7 @@ from stratum.session.store import SessionManager
 
 from .budget import BudgetConfig
 from .hooks import HarnessHook
+from .jobs import Job, JobContext
 from .runtime import AgentSession, RuntimeContext
 from .types import (
     AgentTool,
@@ -29,6 +30,7 @@ from .types import (
     ToolExecutionMode,
     ToolExecutionStartEvent,
     TurnEndEvent,
+    is_read_only_tool,
 )
 
 SubagentRole = str
@@ -38,7 +40,7 @@ ChildHooksFactory = Callable[["AgentRoleSpec"], Sequence[HarnessHook]]
 RoleHooksFactory = Callable[[RuntimeContext, str | None], Sequence[HarnessHook]]
 RoleContributorsFactory = Callable[[RuntimeContext], Sequence[ContextContributor]]
 
-DELEGATION_TOOL_NAMES: frozenset[str] = frozenset({"delegate_task", "delegate_parallel"})
+DELEGATION_TOOL_NAMES: frozenset[str] = frozenset({"delegate_task", "delegate_parallel", "background_job"})
 
 # Default cost-optimized sibling models for read-only scouting/verification roles
 # when heterogeneous routing is enabled (same provider -> no extra API key required).
@@ -52,6 +54,11 @@ DEFAULT_SCOUT_MODEL_MAP: dict[str, str] = {
 }
 
 _TARGET_ARG_KEYS: tuple[str, ...] = ("path", "node_id", "document_id", "target", "id")
+
+
+@runtime_checkable
+class _SessionBoundTool(Protocol):
+    def bind_child_session(self, session: SessionManager) -> AgentTool: ...
 
 
 def default_scout_model_for(parent_model: ModelSpec) -> ModelSpec:
@@ -205,8 +212,8 @@ class SubagentOrchestrator:
     3. Recursion guard: child sessions never receive delegation tools.
     4. Write serialization: read-only roles fan out concurrently up to `max_concurrency`, while
        mutating roles acquire a write lock and receive parent-anchored child hooks.
-    5. Shared accounting & cancellation: subagent usage records into RuntimeContext.usage_ledger
-       and parent `cancel_event` stops all active subagents.
+    5. Foreground children share the caller's cancellation event. Background children use
+       the job manager's signal. Both record usage in RuntimeContext.usage_ledger.
     """
 
     def __init__(
@@ -247,7 +254,10 @@ class SubagentOrchestrator:
         self._write_lock = asyncio.Lock()
         self.records: list[SubagentRunRecord] = []
         self._active_children: set[str] = set()
-        for child in (self._ctx.children or {}).values():
+        saved_children = dict(self._ctx.children or {})
+        if self._ctx.jobs:
+            saved_children.update(self._ctx.jobs.child_records())
+        for child in saved_children.values():
             if "record" in child:
                 data = dict(child["record"])
                 data["focus_files"] = tuple(data["focus_files"])
@@ -352,6 +362,33 @@ class SubagentOrchestrator:
             lines.append(error_msg or "(no tool findings captured before termination)")
         return "\n".join(lines)
 
+    async def submit_background(self, task_spec: SubagentTaskSpec) -> Job:
+        jobs = self._ctx.jobs
+        if jobs is None:
+            raise RuntimeError("Background delegation requires a session job manager")
+        if self._ctx.has_spend_limit and self._ctx.has_spend_limit():
+            raise ValueError("Use execution=wait when a parent token or cost budget requires synchronous accounting")
+        spec = self.role_registry.get(task_spec.role)
+        if not spec or spec.can_mutate_workspace or task_spec.resume_id or not task_spec.task.strip():
+            raise ValueError("Background delegation requires a new task and a read-only role")
+        tools = tuple(tool for tool in self._select_tools(spec) if is_read_only_tool(tool))
+        run_id = f"sub_{uuid.uuid4().hex[:8]}"
+        anchor = self._ctx.get_leaf_id()
+        metadata = {"run_id": run_id, "role": spec.role, "task": task_spec.task, "anchor": anchor}
+
+        async def execute(payload: dict[str, Any], context: JobContext) -> dict[str, Any]:
+            def save_child(key: str, **values: Any) -> None:
+                jobs.save_child(context.id, {"run_id": key, **values})
+
+            isolated = replace(
+                self._ctx, get_leaf_id=lambda: anchor, get_tools=lambda: tools,
+                children=None, save_child=save_child, jobs=None,
+            )
+            record = await self._run_child(run_id, spec, task_spec, context.cancel_event, isolated=isolated)
+            return record.to_dict()
+
+        return jobs.start_child(execute, metadata, self.default_wall_time_sec)
+
     async def run_task(
         self,
         task_spec: SubagentTaskSpec,
@@ -389,6 +426,7 @@ class SubagentOrchestrator:
         spec: AgentRoleSpec,
         task_spec: SubagentTaskSpec,
         cancel_event: asyncio.Event | None,
+        *, isolated: RuntimeContext | None = None,
     ) -> SubagentRunRecord:
         t0 = time.monotonic()
 
@@ -408,7 +446,7 @@ class SubagentOrchestrator:
                 async with self._write_lock:
                     record = await self._execute_isolated(run_id, spec, task_spec, t0, cancel_event)
             else:
-                record = await self._execute_isolated(run_id, spec, task_spec, t0, cancel_event)
+                record = await self._execute_isolated(run_id, spec, task_spec, t0, cancel_event, isolated=isolated)
 
         self.records = [existing for existing in self.records if existing.run_id != run_id]
         self.records.append(record)
@@ -435,6 +473,7 @@ class SubagentOrchestrator:
         self,
         spec: AgentRoleSpec,
         parent_anchor_id: str | None,
+        context: RuntimeContext,
     ) -> list[HarnessHook]:
         """Compose child hooks from explicit orchestrator factory, role spec, and parent session plugins."""
         child_hooks: list[HarnessHook] = []
@@ -449,9 +488,9 @@ class SubagentOrchestrator:
         if self.child_hooks_factory is not None:
             _append_unique(self.child_hooks_factory(spec))
         if spec.hooks_factory is not None:
-            _append_unique(spec.hooks_factory(self._ctx, parent_anchor_id))
-        if self._ctx.build_child_hooks is not None:
-            _append_unique(self._ctx.build_child_hooks(spec, parent_anchor_id))
+            _append_unique(spec.hooks_factory(context, parent_anchor_id))
+        if context.build_child_hooks is not None:
+            _append_unique(context.build_child_hooks(spec, parent_anchor_id))
         return child_hooks
 
     async def _execute_isolated(
@@ -461,7 +500,9 @@ class SubagentOrchestrator:
         task_spec: SubagentTaskSpec,
         start_monotonic: float,
         cancel_event: asyncio.Event | None,
+        *, isolated: RuntimeContext | None = None,
     ) -> SubagentRunRecord:
+        context = isolated or self._ctx
         child_model = self.resolve_model_for_role(spec.role)
         if cancel_event is not None and cancel_event.is_set():
             return SubagentRunRecord(
@@ -493,15 +534,18 @@ class SubagentOrchestrator:
                 raise ValueError("Child task belongs to another workspace.")
         else:
             child_session_mgr = SessionManager.in_memory(cwd=str(self._ctx.cwd))
-        child_tools = self._select_tools(spec)
-        parent_anchor_id = self._ctx.get_leaf_id()
-        previous = (self._ctx.children or {}).get(run_id, {})
+        child_tools = self._select_tools(spec) if not isolated else [
+            tool.bind_child_session(child_session_mgr) if isinstance(tool, _SessionBoundTool) else tool
+            for tool in isolated.get_tools()
+        ]
+        parent_anchor_id = context.get_leaf_id()
+        previous = (context.children or {}).get(run_id, {})
         metadata = {"anchor": previous.get("anchor", parent_anchor_id), "role": spec.role, "task": previous.get("task", task_spec.task)}
-        if self._ctx.save_child:
-            self._ctx.save_child(run_id, **metadata, status="running", usage=previous.get("usage"))
-        child_hooks = self._build_child_hooks(spec, parent_anchor_id)
+        if context.save_child:
+            context.save_child(run_id, **metadata, status="running", usage=previous.get("usage"))
+        child_hooks = self._build_child_hooks(spec, parent_anchor_id, context)
         child_contributors = (
-            tuple(spec.context_contributors_factory(self._ctx))
+            tuple(spec.context_contributors_factory(context))
             if spec.context_contributors_factory is not None
             else ()
         )
@@ -553,6 +597,10 @@ class SubagentOrchestrator:
                 hooks=child_hooks,
                 trace=trace,
             )
+            if isolated and any(not is_read_only_tool(tool) or tool.name not in spec.allowed_tools
+                                or tool.name in DELEGATION_TOOL_NAMES for tool in child_agent.tools):
+                await child_agent.aclose()
+                raise ValueError("Background child hooks may only install allowed read-only tools")
 
             turns = 0
             tool_calls = 0
@@ -604,8 +652,8 @@ class SubagentOrchestrator:
                 await child_agent.aclose()
                 usage = child_agent.cumulative_usage()
                 self._ctx.usage_ledger.record(f"subagent:{spec.role}", usage, key=run_id)
-                if self._ctx.save_child:
-                    self._ctx.save_child(run_id, **metadata, status="cancelled", usage=usage.to_dict())
+                if context.save_child:
+                    context.save_child(run_id, **metadata, status="cancelled", usage=usage.to_dict())
                 raise
             except Exception as exc:
                 status = "error"
@@ -673,8 +721,8 @@ class SubagentOrchestrator:
             model_key=child_model.key,
             partial_fallback_used=partial_fallback_used,
         )
-        if self._ctx.save_child:
-            self._ctx.save_child(run_id, **metadata, status=status, record=record.to_dict(), usage=usage.to_dict())
+        if context.save_child:
+            context.save_child(run_id, **metadata, status=status, record=record.to_dict(), usage=usage.to_dict())
         return record
 
     def totals(self) -> dict[str, Any]:

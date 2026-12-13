@@ -24,7 +24,9 @@ from stratum.ai.types import (
     ToolCallDeltaEvent,
     ToolCallStartEvent,
     ToolResultMessage,
+    input_blocks,
 )
+from stratum.context.token_counter import media_metrics
 
 from .budget import BudgetConfig, BudgetTracker
 from .types import (
@@ -152,6 +154,12 @@ async def _execute_single_tool(
                     is_error=override.is_error if override.is_error is not None else result.is_error,
                     details=override.details if override.details is not None else result.details,
                 )
+
+        if any(not isinstance(block, TextContent) for block in result.content):
+            try:
+                input_blocks(ToolResultMessage(tool_call.id, tool_call.name, result.content), config.model)
+            except ValueError as exc:
+                result = AgentToolResult.text(f"Media rejected: {exc}", is_error=True, details={"media_rejected": True})
 
         if tool_span is not None:
             tool_outcome = execution_result if "hook_error" in result.details else result
@@ -328,6 +336,8 @@ async def run_agent_loop(
                     assistant_msg = await stream.result()
                     if llm_span is not None:
                         u = assistant_msg.usage
+                        used_model = next((candidate for candidate in (request.model, *config.fallback_models)
+                                           if (candidate.provider, candidate.model_id) == (assistant_msg.provider, assistant_msg.model)), request.model)
                         denom = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens
                         hit_rate = (u.cache_read_tokens / denom) if denom > 0 else 0.0
                         llm_span.update_attributes(
@@ -337,6 +347,7 @@ async def run_agent_loop(
                                 "ttft_ms": ttft_ms,
                                 "input_tokens": u.input_tokens,
                                 "prompt_tokens": u.prompt_tokens,
+                                **media_metrics(replace(request, model=used_model), u.prompt_tokens),
                                 "output_tokens": u.output_tokens,
                                 "cache_read_tokens": u.cache_read_tokens,
                                 "reasoning_tokens": u.reasoning_tokens,

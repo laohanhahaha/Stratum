@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from stratum.ai.types import LLMRequest, ToolResultMessage
+from stratum.ai.types import LLMRequest, ModelSpec, ToolResultMessage
 
 from .compaction import (
     CompactionSettings,
@@ -32,12 +32,12 @@ class ToolOutputBudget:
         combined = min(16_384, window // 8, max(0, headroom))
         return cls(combined, calls, min(8_192, window // 16))
 
-    def preview(self, message: ToolResultMessage) -> str | None:
+    def preview(self, message: ToolResultMessage, model: ModelSpec | None = None) -> str | None:
         framing = MESSAGE_FRAMING_TOKENS + estimate_text_tokens(message.tool_name) + 4
         limit = max(0, min(self.per_call, self.remaining // max(1, self.calls_left) - framing))
         self.calls_left -= 1
         content = message.text
-        size = estimate_input_tokens(message)
+        size = estimate_input_tokens(message, model)
         if size <= limit:
             self.remaining = max(0, self.remaining - size - framing)
             return None
@@ -60,7 +60,7 @@ def guard_request(request: LLMRequest, settings: CompactionSettings, *, measured
     window = resolve_effective_context_window(request.model.context_window, settings)
     if not settings.guard_window or window <= 0:
         return
-    estimated = max(measured, estimate_context_tokens(request.messages, system_blocks=request.system_blocks, tools=request.tools))
+    estimated = max(measured, estimate_context_tokens(request.messages, model=request.model, system_blocks=request.system_blocks, tools=request.tools))
     limit = input_safety_limit(window, settings)
     if estimated > limit:
         raise ContextWindowError(f"Request requires ~{estimated} input tokens, exceeding the safe limit {limit}. Split the input or increase the window.")

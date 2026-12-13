@@ -84,7 +84,7 @@ def build_anthropic_payload(request: LLMRequest) -> dict[str, Any]:
             tr_block: dict[str, Any] = {
                 "type": "tool_result",
                 "tool_use_id": msg.tool_call_id,
-                "content": _input_content(msg, request) if request.model.supports_images and image_blocks(msg) else msg.text,
+                "content": _input_content(msg, request) if request.model.supports_images and image_blocks(msg) else input_blocks(msg, request.model)[0].text,
             }
             if msg.is_error:
                 tr_block["is_error"] = True

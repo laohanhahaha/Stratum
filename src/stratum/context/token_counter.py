@@ -6,9 +6,13 @@ import json
 import math
 from collections.abc import Sequence
 
+from stratum.ai.providers.media import ESTIMATED_IMAGE_TOKENS as ESTIMATED_IMAGE_TOKENS
+from stratum.ai.providers.media import estimate_media_tokens
 from stratum.ai.types import (
     AssistantMessage,
     LLMMessage,
+    LLMRequest,
+    ModelSpec,
     SystemBlock,
     TextContent,
     ThinkingContent,
@@ -16,12 +20,11 @@ from stratum.ai.types import (
     ToolResultMessage,
     ToolSchema,
     UserMessage,
-    image_blocks,
+    input_blocks,
 )
 from stratum.session.entries import BranchSummaryEntry, CompactionEntry, MessageEntry, SessionEntry
 
 MESSAGE_FRAMING_TOKENS = 6
-ESTIMATED_IMAGE_TOKENS = 1536
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -38,14 +41,19 @@ def estimate_text_tokens(text: str) -> int:
     return max(1, math.ceil(ascii_chars / 4.0 + non_ascii_chars / 1.5))
 
 
-def estimate_input_tokens(msg: UserMessage | ToolResultMessage) -> int:
-    return estimate_text_tokens(msg.text) + ESTIMATED_IMAGE_TOKENS * len(image_blocks(msg))
+def estimate_input_tokens(msg: UserMessage | ToolResultMessage, model: ModelSpec | None = None) -> int:
+    if isinstance(msg.content, str):
+        return estimate_text_tokens(msg.content)
+    blocks = input_blocks(msg, model) if model else msg.content
+    include_references = isinstance(msg, ToolResultMessage) and model and model.api in ("google-genai", "openai-completions")
+    text = "\n".join(block.text for block in blocks if isinstance(block, TextContent) or include_references)
+    return estimate_text_tokens(text) + sum(estimate_media_tokens(block, model) for block in blocks if not isinstance(block, TextContent))
 
 
-def estimate_message_tokens(msg: LLMMessage) -> int:
+def estimate_message_tokens(msg: LLMMessage, model: ModelSpec | None = None) -> int:
     tokens = MESSAGE_FRAMING_TOKENS
     if isinstance(msg, UserMessage):
-        tokens += estimate_input_tokens(msg)
+        tokens += estimate_input_tokens(msg, model)
     elif isinstance(msg, AssistantMessage):
         for blk in msg.content:
             if isinstance(blk, TextContent):
@@ -56,13 +64,13 @@ def estimate_message_tokens(msg: LLMMessage) -> int:
                 args_json = json.dumps(blk.arguments, ensure_ascii=False)
                 tokens += estimate_text_tokens(blk.name) + estimate_text_tokens(args_json) + 8
     elif isinstance(msg, ToolResultMessage):
-        tokens += estimate_text_tokens(msg.tool_name) + estimate_input_tokens(msg) + 4
+        tokens += estimate_text_tokens(msg.tool_name) + estimate_input_tokens(msg, model) + 4
     return tokens
 
 
-def estimate_entry_tokens(entry: SessionEntry) -> int:
+def estimate_entry_tokens(entry: SessionEntry, model: ModelSpec | None = None) -> int:
     if isinstance(entry, MessageEntry):
-        return estimate_message_tokens(entry.visible_message)
+        return estimate_message_tokens(entry.visible_message, model)
     if isinstance(entry, CompactionEntry):
         return (estimate_text_tokens(entry.summary) + estimate_text_tokens(str(entry.details.get("repo_map", "")))
                 + int(entry.details.get("retained_tokens", 0)) + MESSAGE_FRAMING_TOKENS)
@@ -74,6 +82,7 @@ def estimate_entry_tokens(entry: SessionEntry) -> int:
 def estimate_context_tokens(
     messages: Sequence[LLMMessage],
     *,
+    model: ModelSpec | None = None,
     system_blocks: Sequence[SystemBlock] = (),
     tools: Sequence[ToolSchema] = (),
 ) -> int:
@@ -81,13 +90,31 @@ def estimate_context_tokens(
     for tool in tools:
         schema_json = json.dumps(tool.parameters, ensure_ascii=False)
         total += estimate_text_tokens(tool.name) + estimate_text_tokens(tool.description) + estimate_text_tokens(schema_json) + 12
-    total += sum(estimate_message_tokens(m) for m in messages)
+    total += sum(estimate_message_tokens(message, model) for message in messages)
     return total
+
+
+def media_metrics(request: LLMRequest, actual: int) -> dict[str, int | float]:
+    media = [block for message in request.messages if isinstance(message, (UserMessage, ToolResultMessage))
+             and not isinstance(message.content, str) for block in message.content if not isinstance(block, TextContent)]
+    if not media:
+        return {}
+    model = request.model
+    native = [block for block in media if model.accepts(block)]
+    estimated = estimate_context_tokens(request.messages, model=model, system_blocks=request.system_blocks, tools=request.tools)
+    return {
+        "media_fallback_count": len(media) - len(native),
+        "media_tokens_estimated": sum(estimate_media_tokens(block, model) for block in native),
+        "estimated_input_tokens": estimated,
+        "actual_input_tokens": actual,
+        **({"estimation_error_ratio": round((estimated - actual) / actual, 4)} if actual else {}),
+    }
 
 
 def estimate_branch_context_tokens(
     branch: Sequence[SessionEntry],
     *,
+    model: ModelSpec | None = None,
     system_blocks: Sequence[SystemBlock] = (),
     tools: Sequence[ToolSchema] = (),
     guard: bool = False,
@@ -119,13 +146,13 @@ def estimate_branch_context_tokens(
 
     measured = 0
     if last_usage_idx >= 0:
-        trailing = sum(estimate_entry_tokens(e) for e in branch[last_usage_idx + 1 :])
+        trailing = sum(estimate_entry_tokens(entry, model) for entry in branch[last_usage_idx + 1 :])
         measured = last_usage_tokens + trailing
         if not guard:
             return measured
 
     start_idx = max(0, last_compaction_idx)
-    segment_tokens = sum(estimate_entry_tokens(entry) for entry in branch[start_idx:])
+    segment_tokens = sum(estimate_entry_tokens(entry, model) for entry in branch[start_idx:])
     if last_compaction_idx >= 0:
         compaction = branch[last_compaction_idx]
         assert isinstance(compaction, CompactionEntry)
@@ -134,7 +161,7 @@ def estimate_branch_context_tokens(
             last_compaction_idx,
         )
         segment_tokens += sum(
-            estimate_entry_tokens(entry) for entry in branch[kept:last_compaction_idx]
+            estimate_entry_tokens(entry, model) for entry in branch[kept:last_compaction_idx]
             if isinstance(entry, (MessageEntry, BranchSummaryEntry))
         )
     overhead = estimate_context_tokens([], system_blocks=system_blocks, tools=tools)

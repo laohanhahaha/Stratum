@@ -15,12 +15,12 @@ from stratum.session.store import SessionManager
 from .budget import BudgetConfig, BudgetTracker
 
 
-def recover_children(session: SessionManager) -> None:
+def recover_children(session: SessionManager, background: dict[str, dict[str, Any]] | None = None) -> None:
     if not session.path:
         return
     directory = session.path.with_suffix(".children")
-    for key, child in session.children.items():
-        if child["status"] != "running" or not re.fullmatch(r"sub_[a-f0-9]{8}", key):
+    for key, child in {**session.children, **(background or {})}.items():
+        if child.get("status") != "running" or not re.fullmatch(r"sub_[a-f0-9]{8}", key):
             continue
         path = directory / f"{key}.jsonl"
         if not path.is_file() or path.is_symlink() or directory.resolve() != directory.absolute():

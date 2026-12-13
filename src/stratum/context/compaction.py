@@ -221,7 +221,7 @@ def should_compact(
     threshold = compute_compaction_threshold(model.context_window, settings)
     if threshold <= 0:
         return False
-    tokens = estimate_branch_context_tokens(branch, system_blocks=system_blocks, tools=tools, guard=settings.guard_window)
+    tokens = estimate_branch_context_tokens(branch, model=model, system_blocks=system_blocks, tools=tools, guard=settings.guard_window)
     return tokens > threshold
 
 
@@ -229,6 +229,7 @@ def prepare_compaction(
     branch: Sequence[SessionEntry],
     settings: CompactionSettings,
     *,
+    model: ModelSpec | None = None,
     system_blocks: Sequence[SystemBlock] = (),
     tools: Sequence[ToolSchema] = (),
     policy: SummaryPolicy | None = None,
@@ -277,7 +278,7 @@ def prepare_compaction(
     cut_idx = 0
     for idx in range(len(msg_entries) - 1, -1, -1):
         entry = msg_entries[idx]
-        accumulated += estimate_entry_tokens(entry)
+        accumulated += estimate_entry_tokens(entry, model)
         if accumulated >= settings.keep_recent_tokens:
             candidate = idx
             while candidate < len(msg_entries) and not _is_valid_cut_point(msg_entries[candidate]):
@@ -334,7 +335,7 @@ def prepare_compaction(
         [*messages_to_summarize, *turn_prefix_messages],
         previous_details=previous_details,
     )
-    tokens_before = estimate_branch_context_tokens(branch, system_blocks=system_blocks, tools=tools, guard=settings.guard_window)
+    tokens_before = estimate_branch_context_tokens(branch, model=model, system_blocks=system_blocks, tools=tools, guard=settings.guard_window)
 
     return CompactionPreparation(
         first_kept_entry_id=cut_entry.id,

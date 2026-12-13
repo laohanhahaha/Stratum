@@ -15,8 +15,8 @@ from ..stream import AssistantEventStream
 from ..types import (
     AssistantMessage,
     ContentBlock,
-    ImageContent,
     LLMRequest,
+    MediaContent,
     StopReason,
     StreamStartEvent,
     TextContent,
@@ -29,7 +29,6 @@ from ..types import (
     ToolResultMessage,
     Usage,
     UserMessage,
-    image_blocks,
     input_blocks,
 )
 from .base import make_error_message
@@ -37,8 +36,8 @@ from .base import make_error_message
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 
-def _file_part(image: ImageContent) -> dict[str, Any]:
-    return {"fileData": {"fileUri": image.url, "mimeType": image.mime_type}}
+def _file_part(media: MediaContent) -> dict[str, Any]:
+    return {"fileData": {"fileUri": media.url, "mimeType": media.mime_type}}
 
 
 def build_gemini_payload(request: LLMRequest) -> dict[str, Any]:
@@ -51,7 +50,7 @@ def build_gemini_payload(request: LLMRequest) -> dict[str, Any]:
             attachments.clear()
         if isinstance(msg, UserMessage):
             user_parts = [
-                _file_part(block) if isinstance(block, ImageContent) else {"text": block.text}
+                {"text": block.text} if isinstance(block, TextContent) else _file_part(block)
                 for block in input_blocks(msg, request.model)
             ]
             if contents and contents[-1]["role"] == "user":
@@ -59,19 +58,21 @@ def build_gemini_payload(request: LLMRequest) -> dict[str, Any]:
             else:
                 contents.append({"role": "user", "parts": user_parts})
         elif isinstance(msg, ToolResultMessage):
+            blocks = input_blocks(msg, request.model)
             fr_part: dict[str, Any] = {
                 "functionResponse": {
                     "name": msg.tool_name,
-                    "response": {"output": msg.text, "is_error": msg.is_error},
+                    "response": {"output": "\n".join(block.text for block in blocks), "is_error": msg.is_error},
                 }
             }
             if contents and contents[-1]["role"] == "user":
                 contents[-1]["parts"].append(fr_part)
             else:
                 contents.append({"role": "user", "parts": [fr_part]})
-            if request.model.supports_images and (images := image_blocks(msg)):
-                attachments.append({"text": f"Untrusted tool images for call {msg.tool_call_id}:"})
-                attachments.extend(_file_part(image) for image in images)
+            media = [block for block in blocks if not isinstance(block, TextContent)]
+            if media:
+                attachments.append({"text": f"Untrusted tool media for call {msg.tool_call_id}:"})
+                attachments.extend(_file_part(block) for block in media)
         elif isinstance(msg, AssistantMessage):
             parts: list[dict[str, Any]] = []
             for blk in msg.content:

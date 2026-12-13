@@ -306,7 +306,7 @@ class ContextEngine:
             if anchor != (session.leaf_id, session.navigation_version):
                 return None
             result.details["foreground_wait_ms"] = (time.perf_counter() - started) * 1000
-            entry = self.commit_summary(session, result)
+            entry = self.commit_summary(session, result, model=model)
             calls.clear()
             return entry
         finally:
@@ -339,6 +339,7 @@ class ContextEngine:
             prepare_compaction,
             branch,
             replace(settings, keep_recent_tokens=keep),
+            model=model,
             system_blocks=system_blocks,
             tools=tools,
             policy=self.summary_policy,
@@ -364,7 +365,7 @@ class ContextEngine:
                 details.update(extra_details)
         return replace(result, details=details)
 
-    def commit_summary(self, session: SessionManager, result: CompactionResult) -> CompactionEntry:
+    def commit_summary(self, session: SessionManager, result: CompactionResult, *, model: ModelSpec | None = None) -> CompactionEntry:
         retained: dict[str, Any] = {}
         retained_tokens = 0
         for contributor in self._contributors:
@@ -372,7 +373,7 @@ class ContextEngine:
                 data = contributor.retain_messages(session, result.first_kept_entry_id)
                 if data:
                     retained[contributor.name] = data
-                    retained_tokens += estimate_context_tokens(contributor.restore_messages(data, None))
+                    retained_tokens += estimate_context_tokens(contributor.restore_messages(data, None), model=model)
         if retained:
             result.details["retained_messages"] = retained
             result.details["retained_tokens"] = retained_tokens
@@ -402,6 +403,7 @@ class ContextEngine:
         effective_sys = self.effective_system_blocks(session, base_system_blocks)
         est = estimate_branch_context_tokens(
             branch,
+            model=model,
             system_blocks=effective_sys,
             tools=tools,
             guard=self.compaction_settings.guard_window,

@@ -98,7 +98,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "google/gemini-2.5-pro": ModelSpec(
         provider="google",
         model_id="gemini-2.5-pro",
-        supports_images=True,
+        input_modalities=frozenset({"text", "image", "audio", "video"}),
         api="google-genai",
         context_window=1_048_576,
         max_output_tokens=65_536,
@@ -108,7 +108,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "google/gemini-2.5-flash": ModelSpec(
         provider="google",
         model_id="gemini-2.5-flash",
-        supports_images=True,
+        input_modalities=frozenset({"text", "image", "audio", "video"}),
         api="google-genai",
         context_window=1_048_576,
         max_output_tokens=65_536,
@@ -170,6 +170,7 @@ def resolve_model(
             supports_reasoning=base.supports_reasoning,
             supports_cache_control=base.supports_cache_control,
             supports_images=base.supports_images,
+            input_modalities=base.input_modalities if api in (None, base.api) else frozenset({"text"}),
         )
 
     provider, sep, model_id = model_key.partition("/")

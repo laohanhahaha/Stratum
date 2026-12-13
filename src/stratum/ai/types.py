@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -35,33 +36,89 @@ class TextContent:
 
 
 @dataclass(frozen=True, slots=True)
-class ImageContent:
-    """A durable image reference with a text projection for summaries and text-only models."""
+class _MediaReference:
+    """A reference with a text projection for summaries and text-only models."""
 
     url: str
-    mime_type: str = "image/png"
+    mime_type: str
     alt: str = ""
-    type: Literal["image"] = field(init=False, default="image")
+    type: str = field(init=False)
 
     def __post_init__(self) -> None:
         parsed = urlsplit(self.url)
         if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-                or len(self.url) > 4096 or any(char.isspace() for char in self.url)):
-            raise ValueError("Use an HTTPS image reference without credentials or inline data")
-        if self.mime_type not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
-            raise ValueError("Unsupported image MIME type")
+                or len(self.url) > 4096 or any(char.isspace() or ord(char) < 32 for char in self.url)):
+            raise ValueError("Use an HTTPS media reference without credentials or inline data")
+        if self.mime_type not in _MEDIA_TYPES[self.type]:
+            raise ValueError(f"Unsupported {self.type} MIME type")
         if len(self.alt) > 1024:
-            raise ValueError("Image description exceeds 1024 characters")
+            raise ValueError("Media description exceeds 1024 characters")
 
     @property
     def text(self) -> str:
-        return f"[Image reference: {self.alt or self.mime_type}]"
+        return f"[{self.type.title()} reference: {self.alt or self.mime_type}]"
 
     def to_dict(self) -> dict[str, Any]:
         return {"type": self.type, "url": self.url, "mime_type": self.mime_type, "alt": self.alt}
 
 
-InputBlock = TextContent | ImageContent
+_MEDIA_TYPES = {
+    "image": {"image/jpeg", "image/png", "image/webp", "image/gif"},
+    "audio": {"audio/mpeg", "audio/mp3", "audio/wav", "audio/aac", "audio/flac", "audio/ogg", "audio/webm", "audio/m4a"},
+    "video": {"video/mp4", "video/mpeg", "video/webm", "video/quicktime", "video/avi", "video/3gpp"},
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ImageContent(_MediaReference):
+    mime_type: str = "image/png"
+    type: str = field(init=False, default="image")
+    width: int | None = None
+    height: int | None = None
+
+    def __post_init__(self) -> None:
+        _MediaReference.__post_init__(self)
+        if (self.width is None) != (self.height is None) or any(
+            type(value) is not int or value <= 0 for value in (self.width, self.height) if value is not None
+        ):
+            raise ValueError("Provide both positive image dimensions or neither")
+
+    def to_dict(self) -> dict[str, Any]:
+        data = _MediaReference.to_dict(self)
+        if self.width is not None:
+            data.update(width=self.width, height=self.height)
+        return data
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _TimedMedia(_MediaReference):
+    duration_seconds: float
+
+    def __post_init__(self) -> None:
+        _MediaReference.__post_init__(self)
+        seconds = self.duration_seconds
+        if type(seconds) not in (int, float) or seconds <= 0 or seconds > 1e300 or not math.isfinite(seconds):
+            raise ValueError("Expected a finite positive duration_seconds")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**_MediaReference.to_dict(self), "duration_seconds": self.duration_seconds}
+
+
+@dataclass(frozen=True, slots=True)
+class AudioContent(_TimedMedia):
+    mime_type: str = "audio/wav"
+    type: str = field(init=False, default="audio")
+
+
+@dataclass(frozen=True, slots=True)
+class VideoContent(_TimedMedia):
+    mime_type: str = "video/mp4"
+    type: str = field(init=False, default="video")
+
+
+MediaContent = ImageContent | AudioContent | VideoContent
+MediaFallback = Literal["reject", "text_fallback"] | Callable[[MediaContent], str]
+InputBlock = TextContent | MediaContent
 PromptContent = str | tuple[InputBlock, ...]
 
 
@@ -69,7 +126,10 @@ def _input_block(data: dict[str, Any]) -> InputBlock:
     if data.get("type", "text") == "text":
         return TextContent(text=str(data.get("text", "")))
     if data["type"] == "image":
-        return ImageContent(data["url"], data.get("mime_type", "image/png"), data.get("alt", ""))
+        return ImageContent(data["url"], data.get("mime_type", "image/png"), data.get("alt", ""), data.get("width"), data.get("height"))
+    if data["type"] in ("audio", "video"):
+        media = AudioContent if data["type"] == "audio" else VideoContent
+        return media(data["url"], data["mime_type"], data.get("alt", ""), duration_seconds=data["duration_seconds"])
     raise ValueError(f"Invalid input block type: {data['type']!r}")
 
 
@@ -239,6 +299,23 @@ class ModelSpec:
     supports_reasoning: bool = False
     supports_cache_control: bool = False
     supports_images: bool = False
+    input_modalities: frozenset[str] = frozenset({"text"})
+    media_fallback: MediaFallback = "text_fallback"
+    media_estimator: Callable[[MediaContent], int] | None = None
+
+    def __post_init__(self) -> None:
+        modes = frozenset(self.input_modalities) | {"text"}
+        if self.supports_images:
+            modes = modes | {"image"}
+        if modes - {"text", *_MEDIA_TYPES}:
+            raise ValueError("Invalid input modality")
+        if not callable(self.media_fallback) and self.media_fallback not in ("reject", "text_fallback"):
+            raise ValueError("Invalid media fallback")
+        object.__setattr__(self, "input_modalities", modes)
+        object.__setattr__(self, "supports_images", "image" in modes)
+
+    def accepts(self, block: MediaContent) -> bool:
+        return block.type in self.input_modalities and (isinstance(block, ImageContent) or self.api in ("google-genai", "faux"))
 
     @property
     def key(self) -> str:
@@ -363,9 +440,22 @@ def image_blocks(message: UserMessage | ToolResultMessage) -> tuple[ImageContent
 
 
 def input_blocks(message: UserMessage | ToolResultMessage, model: ModelSpec) -> tuple[InputBlock, ...]:
-    if model.supports_images and not isinstance(message.content, str) and image_blocks(message):
-        return message.content
-    return (TextContent(message.text),)
+    if isinstance(message.content, str):
+        return (TextContent(message.content),)
+    blocks: list[InputBlock] = []
+    for block in message.content:
+        if isinstance(block, TextContent) or model.accepts(block):
+            blocks.append(block)
+        elif model.media_fallback == "reject":
+            raise ValueError(f"{model.key} does not support {block.type} input")
+        else:
+            text = model.media_fallback(block) if callable(model.media_fallback) else block.text
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("Media fallback requires a nonempty description")
+            blocks.append(TextContent(text))
+    if all(isinstance(block, TextContent) for block in blocks):
+        return (TextContent("\n".join(block.text for block in blocks)),)
+    return tuple(blocks)
 
 
 def llm_message_from_dict(data: dict[str, Any]) -> LLMMessage:

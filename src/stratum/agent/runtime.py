@@ -24,11 +24,13 @@ from stratum.ai.types import (
     ModelSpec,
     PromptContent,
     SystemBlock,
+    TextContent,
     ThinkingLevel,
     ToolCallContent,
     ToolResultMessage,
     Usage,
     UserMessage,
+    input_blocks,
 )
 from stratum.context.cache_stats import CacheSessionReport
 from stratum.context.compaction import (
@@ -77,6 +79,7 @@ from .hooks import (
     UsageLedger,
 )
 from .inbox import PromptQueue, SteeringInbox
+from .jobs import Job, JobManager
 from .loop import agent_loop
 from .resume import (
     begin_run,
@@ -181,6 +184,8 @@ class RuntimeContext:
     summary_policy: SummaryPolicy | None = None
     approval_callback: ApprovalCallback | None = None
     build_child_hooks: Callable[[Any, str | None], Sequence[HarnessHook]] | None = None
+    jobs: JobManager | None = None
+    has_spend_limit: Callable[[], bool] | None = None
 
 
 class AgentSession:
@@ -226,6 +231,7 @@ class AgentSession:
         hooks: Sequence[HarnessHook] = (),
         child_hook_builders: Sequence[Callable[[Any, str | None], Sequence[HarnessHook]]] = (),
         usage_ledger: UsageLedger | None = None,
+        max_background_jobs: int = 3,
         trace: TraceRecorder | None = None,
     ) -> None:
         self.model = model
@@ -310,8 +316,16 @@ class AgentSession:
         self.before_tool_call = before_tool_call
         self.after_tool_call = after_tool_call
         self.usage_ledger = usage_ledger or UsageLedger()
-        recover_children(self.session)
-        for child_id, child in self.session.children.items():
+        self.jobs = JobManager(
+            path=self.session.path.with_suffix(".jobs.json") if self.session.path else None,
+            session_id=self.session.header.id, max_concurrency=max_background_jobs,
+            anchor=lambda: self.session.leaf_id,
+            on_branch=lambda anchor: any(entry.id == anchor for entry in self.session.get_branch()),
+            trace=trace, notify=self._notify_job,
+        )
+        background_children = self.jobs.child_records()
+        recover_children(self.session, background_children)
+        for child_id, child in {**self.session.children, **background_children}.items():
             if child.get("usage"):
                 self.usage_ledger.record(f"subagent:{child['role']}", Usage.from_dict(child["usage"]), key=child_id)
         self.trace = trace
@@ -390,6 +404,17 @@ class AgentSession:
             raise RuntimeError("Steering requires an active prompt")
         return self._inbox.add(text)
 
+    @staticmethod
+    def _job_notice(job: Job) -> str:
+        if job.kind == "subagent":
+            return f"[Background subagent {job.id} {job.status}. Use background_job to fetch the result if needed.]"
+        return f"[Background job {job.id} {job.status}.]"
+
+    def _notify_job(self, job: Job) -> None:
+        if not self._closed and self._inbox and self._active_cancel and not self._active_cancel.is_set():
+            receipt = self._inbox.add(self._job_notice(job))
+            receipt.add_done_callback(lambda accepted: self.jobs.acknowledge([job]) if accepted.result() else None)
+
     def enqueue(
         self, text: str, *, collect: bool = False, interrupt: bool = False,
     ) -> asyncio.Future[list[LLMMessage]]:
@@ -444,6 +469,7 @@ class AgentSession:
                 await stream.aclose(grace=0.25)
         if self._inbox:
             self._inbox.close()
+        await self.jobs.aclose()
 
     def interrupt(self, reason: str) -> None:
         if self._active_cancel is not None and not self._active_cancel.is_set():
@@ -626,6 +652,11 @@ class AgentSession:
             summary_policy=self.context_engine.summary_policy,
             approval_callback=self._approval_callback,
             build_child_hooks=self._build_child_hooks_from_session,
+            jobs=self.jobs,
+            has_spend_limit=lambda: (
+                self.budget_config.max_total_tokens is not None or self.budget_config.max_cost_usd is not None
+                or bool(self.session.run and any(self.session.run.limits.get(key) is not None for key in ("max_total_tokens", "max_cost_usd")))
+            ),
         )
 
     @property
@@ -759,6 +790,7 @@ class AgentSession:
         if self.trace is not None:
             tokens_after = estimate_context_tokens(
                 self.active_messages,
+                model=self.model,
                 system_blocks=self.context_engine.effective_system_blocks(self.session, self.system_blocks),
                 tools=self.tool_schemas(),
             )
@@ -944,6 +976,12 @@ class AgentSession:
         if (self._operation_active() or self._sync_compaction is not None
                 or (self._queue.pending and self._queue.worker is not asyncio.current_task())):
             raise RuntimeError("Another prompt or manual compaction is active in this session")
+        if self.model.media_fallback == "reject":
+            for message in self.active_messages:
+                if isinstance(message, (UserMessage, ToolResultMessage)):
+                    input_blocks(message, self.model)
+        if not isinstance(text, str):
+            input_blocks(UserMessage(text), self.model)
         state, tracker = begin_run(self.session, self.budget_config, new_limits=resume_budget)
         if state.run_id and self._recovery_verifiers:
             anchors = {entry.id for entry in run_entries(self.session, state)}
@@ -969,6 +1007,10 @@ class AgentSession:
         self._active_cancel = cancel_event
         self._interruption = None
         history = self.active_messages
+        notices = self.jobs.pending_notifications()
+        if notices:
+            notice = "\n".join(self._job_notice(job) for job in notices) + "\n\n"
+            text = notice + text if isinstance(text, str) else (TextContent(notice), *text)
         user_msg = UserMessage(content=text)
         inbox = SteeringInbox()
         output_budget: ToolOutputBudget | None = None
@@ -979,6 +1021,12 @@ class AgentSession:
             for key, child in self.session.children.items()
             if child.get("usage")
         }
+
+        def accepted() -> None:
+            if notices:
+                self.jobs.acknowledge(notices)
+                notices.clear()
+            inbox.acknowledge(True)
 
         def _persist(msg: LLMMessage) -> None:
             nonlocal output_budget, last_stop, started
@@ -1000,12 +1048,12 @@ class AgentSession:
                 started = True
                 if not settings.guard_window:
                     self.session.finish_pending_prompt()
-                    inbox.acknowledge(True)
+                    accepted()
                 return
             if isinstance(msg, AssistantMessage):
                 last_stop = msg.stop_reason
             if isinstance(msg, ToolResultMessage) and output_budget is not None:
-                preview = output_budget.preview(msg)
+                preview = output_budget.preview(msg, config.model)
             if isinstance(msg, ToolResultMessage):
                 for key, child in self.session.children.items():
                     if child.get("usage"):
@@ -1034,6 +1082,7 @@ class AgentSession:
                     return
                 used = estimate_branch_context_tokens(
                     self.session.get_branch(),
+                    model=config.model,
                     system_blocks=self.context_engine.effective_system_blocks(self.session, config.system_blocks),
                     tools=config.tool_schemas(),
                     guard=True,
@@ -1080,19 +1129,23 @@ class AgentSession:
             request = await prepared if inspect.isawaitable(prepared) else prepared
             measured_input = 0
             if self.build_request is None and messages == self.active_messages:
-                measured_input = estimate_branch_context_tokens(self.session.get_branch())
+                measured_input = estimate_branch_context_tokens(self.session.get_branch(), model=request.model)
             try:
                 guard_request(request, self.compaction_settings, measured=measured_input)
             except ContextWindowError:
                 self.session.finish_pending_prompt(rejected=True)
                 raise
             self.session.finish_pending_prompt()
-            inbox.acknowledge(True)
+            accepted()
             return request
 
         def guard_fallback(request: LLMRequest) -> bool:
             try:
-                guard_request(request, self.compaction_settings, measured=measured_input)
+                for message in request.messages:
+                    if isinstance(message, (ToolResultMessage, UserMessage)):
+                        input_blocks(message, request.model)
+                measured = estimate_branch_context_tokens(self.session.get_branch(), model=request.model) if measured_input else 0
+                guard_request(request, self.compaction_settings, measured=measured)
             except ValueError:
                 return False
             return True
@@ -1156,7 +1209,7 @@ class AgentSession:
             stage_tool_result=self.session.stage_tool_result,
             retry_config=self.retry_config,
             fallback_models=self.fallback_models,
-            fallback_guard=guard_fallback if self.compaction_settings.guard_window else None,
+            fallback_guard=guard_fallback,
             build_request=build_guarded_request if self.compaction_settings.guard_window else req_builder,
             prepare_next_turn=_prepare_turn,
             before_tool_call=_before_tool,

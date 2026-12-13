@@ -39,6 +39,7 @@ from .hooks import (
     UsageLedger,
     hook_resource_owner,
 )
+from .jobs import Job, JobContext, JobExecutor, JobManager, JobStatus
 from .loop import agent_loop, run_agent_loop
 from .multi_agent import (
     DEFAULT_SCOUT_MODEL_MAP,
@@ -175,6 +176,11 @@ __all__ = [
     "HarnessHook",
     "HookExecutionError",
     "HookPipeline",
+    "Job",
+    "JobContext",
+    "JobExecutor",
+    "JobManager",
+    "JobStatus",
     "MessageEndEvent",
     "OnMessageCompleteHook",
     "PolicyHook",

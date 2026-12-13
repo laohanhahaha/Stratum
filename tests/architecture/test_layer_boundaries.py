@@ -38,6 +38,7 @@ KERNEL_MODULES: tuple[str, ...] = (
     "agent/loop.py",
     "agent/runtime.py",
     "agent/inbox.py",
+    "agent/jobs.py",
     "agent/background.py",
     "agent/resume.py",
     "agent/hooks.py",

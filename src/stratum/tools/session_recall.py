@@ -85,6 +85,9 @@ class SessionRecallTool:
     def __init__(self, session: SessionManager) -> None:
         self.session = session
 
+    def bind_child_session(self, session: SessionManager) -> SessionRecallTool:
+        return SessionRecallTool(session)
+
     async def execute(
         self,
         args: dict[str, Any],

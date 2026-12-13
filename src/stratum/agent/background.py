@@ -168,7 +168,7 @@ class BackgroundCompaction:
         branch = agent.session.get_branch()
         system = engine.effective_system_blocks(agent.session, config.system_blocks)
         tools = config.tool_schemas()
-        tokens = estimate_branch_context_tokens(branch, system_blocks=system, tools=tools, guard=settings.guard_window)
+        tokens = estimate_branch_context_tokens(branch, model=config.model, system_blocks=system, tools=tools, guard=settings.guard_window)
         draft = self._draft
         if draft is not None and (draft.resident != resident or not draft.valid(agent)):
             await self.close("stale")
@@ -252,7 +252,7 @@ class BackgroundCompaction:
             "ready_at_commit": ready,
         }
         entry = agent.context_engine.commit_summary(
-            agent.session, replace(result, details=details, tokens_before=tokens),
+            agent.session, replace(result, details=details, tokens_before=tokens), model=draft.model,
         )
         self._draft = None
         agent.record_compaction(entry)
