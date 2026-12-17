@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import signal
+import sqlite3
 import sys
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 
 from prompt_toolkit import PromptSession
@@ -25,6 +27,7 @@ from stratum.agent.hooks import HookExecutionError
 from stratum.agent.multi_agent import RoleRegistry
 from stratum.agent.runtime import AgentSession
 from stratum.agent.types import (
+    AgentEndEvent,
     AgentEvent,
     AssistantStreamForwardEvent,
     BudgetExceededEvent,
@@ -42,8 +45,11 @@ from stratum.ai.types import (
 from stratum.codeintel.repo_map import build_repo_map
 from stratum.context.compaction import CompactionSettings
 from stratum.mcp import MCPManager, MCPServerConfig
+from stratum.memory import PendingNote, ProjectMemory
+from stratum.memory_semantic import SemanticBatch
 from stratum.plugins.base import CapabilityPlugin
 from stratum.plugins.capabilities import CapabilityDiscoveryPlugin
+from stratum.plugins.memory import MemoryPlugin
 from stratum.plugins.workflow import WorkflowPlugin, run_workflow
 from stratum.policy import ApprovalRequest, SandboxConfig, WorkspacePolicyGuard, create_sandbox
 from stratum.profiles.coding_roles import CODING_ROLE_SPECS
@@ -271,6 +277,77 @@ async def _run_interactive(args: argparse.Namespace) -> int:
             return 1
 
 
+_MEMORY_HELP = (
+    "/memory list | show <key> | search <query> | save <key> <text> | update <key> <text>\n"
+    "/memory pending | accept <key> | reject <key> | expire <key> <days|never> | forget <key> | forget-sensitive <key> | prune | used <key> | verify <key>"
+)
+
+
+def _preview_note(candidate: PendingNote) -> str:
+    item = candidate.suggestion
+    change = f"replace {candidate.previous.text!r} with" if candidate.previous else "add"
+    return f"[{item.source}] {item.key}: {change} {item.text!r}"
+
+
+def _memory_command(memory: ProjectMemory | None, line: str, *, plan_mode: bool) -> str:
+    if memory is None:
+        return "Project memory is off. Start with --memory to enable it."
+    parts = line.split(maxsplit=2)
+    if len(parts) < 2:
+        return _MEMORY_HELP
+    action = parts[1]
+    arg = parts[2] if len(parts) == 3 else ""
+    if action == "list" and not arg:
+        return "\n".join(memory.keys()) or "No project notes."
+    if action == "pending" and not arg:
+        return "\n".join(map(_preview_note, memory.pending())) or "No pending suggestions."
+    if action == "search" and arg:
+        hits = memory.search(arg, top_k=10)
+        return "\n".join(f"{key}: {text}" for key, text in hits.items()) or "No matching project notes."
+    if action == "show" and arg:
+        note = memory.get(arg)
+        if not note:
+            return "No active note with that key."
+        expiry = datetime.fromtimestamp(note.expires_at, UTC).isoformat() if note.expires_at is not None else "never"
+        return f"{note.key}: {note.text}\nsource={note.source} updated={note.updated_at} expires={expiry}"
+    if plan_mode:
+        return "Project memory is read-only in Plan Mode. Use /build to change notes."
+    if action == "prune" and not arg:
+        return f"Removed {memory.prune()} expired project notes."
+    if not arg:
+        return _MEMORY_HELP
+    pair = arg.split(maxsplit=1)
+    if action in ("save", "update") and len(pair) == 2:
+        if action == "update":
+            memory.update(pair[0], pair[1])
+        else:
+            memory.save(pair[0], pair[1])
+        return f"Saved project note {pair[0]}."
+    if action == "expire" and len(pair) == 2:
+        if pair[1] != "never" and not pair[1].isdecimal():
+            raise ValueError("Use a whole number of days or never.")
+        memory.expire(pair[0], None if pair[1] == "never" else float(pair[1]) * 86400)
+        return f"Changed expiration for {pair[0]}."
+    if action == "forget":
+        return f"Forgot project note {arg}." if memory.forget(arg) else "No such project note."
+    if action == "forget-sensitive":
+        if memory.forget(arg, sensitive=True):
+            return "Forgot note and enabled exact-text filtering. Session files are unchanged."
+        return "No such project note."
+    if action in ("used", "verify"):
+        note = memory.get(arg)
+        if not note:
+            return "No active note with that key."
+        memory.feedback(arg, version=note.version, verified=action == "verify")
+        return f"Recorded feedback for {arg} v{note.version}."
+    if action == "accept":
+        memory.accept(arg)
+        return f"Saved project note {arg}."
+    if action == "reject":
+        return "Suggestion dismissed." if memory.reject(arg) else "No such suggestion."
+    return _MEMORY_HELP
+
+
 async def _interactive_session(args: argparse.Namespace, resources: AsyncExitStack) -> int:
     console = Console()
     cwd = Path(args.cwd).resolve()
@@ -348,6 +425,18 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
             )
 
     plugins: list[CapabilityPlugin] = []
+    memory = None
+    semantic = None
+    if args.memory or args.memory_semantic:
+        try:
+            memory = ProjectMemory(cwd)
+        except sqlite3.Error as exc:
+            raise ValueError(f"Cannot open project memory: {exc}") from exc
+        resources.callback(memory.close)
+        if args.memory_semantic:
+            semantic = SemanticBatch(memory, batch_size=args.memory_batch_size)
+        plugins.append(MemoryPlugin(memory))
+        console.print(_MEMORY_HELP, markup=False, style="dim")
     mcp_tools = mcp_manager.get_agent_tools()
     if loading == "deferred":
         missing = pinned.difference(tool.name for tool in mcp_tools)
@@ -414,6 +503,15 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
         console.print("/workflow to inspect the draft · /workflow run <proposal-id> to run or retry", markup=False)
     _show_recovery(console, agent)
 
+    async def consolidate(*, force: bool) -> None:
+        if semantic is None:
+            return
+        try:
+            for item in await semantic.flush(agent, force=force):
+                console.print(_preview_note(item), markup=False)
+        except Exception as exc:
+            console.print(f"Semantic extraction skipped ({type(exc).__name__}).", style="yellow")
+
     while True:
         try:
             user_input = (await prompt_session.prompt_async("\nstratum> ")).strip()
@@ -425,6 +523,15 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
             continue
         if user_input in ("/exit", "/quit"):
             break
+        if user_input.split(maxsplit=1)[0] == "/memory":
+            try:
+                parts = user_input.split(maxsplit=2)
+                if semantic and not agent.plan_mode and len(parts) == 3 and parts[1] in {"forget", "forget-sensitive", "reject"}:
+                    semantic.clear()
+                console.print(_memory_command(memory, user_input, plan_mode=agent.plan_mode), markup=False)
+            except (ValueError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False, style="red")
+            continue
         if user_input == "/abandon":
             try:
                 agent.abandon()
@@ -532,6 +639,8 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
             target_id = user_input[len("/rollback ") :].strip()
             try:
                 rb = agent.rollback(target_id)
+                if semantic:
+                    semantic.clear()
             except Exception as exc:
                 console.print(f"[red]Rollback failed:[/red] {exc}")
                 continue
@@ -551,6 +660,7 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
             if comp is None:
                 console.print("[dim]Not enough messages to compact.[/dim]")
             else:
+                await consolidate(force=True)
                 console.print(
                     f"[green]Compacted[/green] entry={comp.id} tokens_before={comp.tokens_before} "
                     f"first_kept={comp.first_kept_entry_id}"
@@ -565,6 +675,8 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
             summarize = "--no-summary" not in parts[1:]
             try:
                 bs = await agent.switch_branch(target_id, summarize=summarize)
+                if semantic:
+                    semantic.clear()
             except Exception as exc:
                 console.print(f"[red]Branch switch failed:[/red] {exc}")
                 continue
@@ -581,9 +693,13 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
             target = user_input[len("/model ") :].strip()
             new_model = resolve_model(target)
             agent.set_model(new_model)
+            if semantic:
+                semantic.clear()
             console.print(f"Switched model to [cyan]{new_model.key}[/cyan] ({new_model.api})")
             continue
 
+        previous_compaction = session.active_view().compaction if semantic else None
+        finished: AgentEndEvent | None = None
         wrote_text = False
         async for ev in _prompt_events(console, agent, user_input):
             if isinstance(ev, AssistantStreamForwardEvent):
@@ -601,6 +717,8 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
                 elif isinstance(inner, DoneEvent) and wrote_text:
                     console.print()
                     wrote_text = False
+            elif isinstance(ev, AgentEndEvent):
+                finished = ev
             elif isinstance(ev, ToolExecutionStartEvent):
                 if wrote_text:
                     console.print()
@@ -615,6 +733,17 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
                     wrote_text = False
                 console.print(f"[red]Stopped ({ev.reason}):[/red] {ev.detail}")
 
+        if (memory and finished and not agent.plan_mode and session.run
+                and session.run.status == "completed"):
+            try:
+                for candidate in memory.suggest(finished.messages):
+                    console.print(_preview_note(candidate), markup=False)
+                    console.print(f"/memory accept {candidate.suggestion.key} or /memory reject {candidate.suggestion.key}", markup=False)
+                if semantic:
+                    semantic.observe(finished.messages)
+                    await consolidate(force=session.active_view().compaction is not previous_compaction)
+            except sqlite3.Error as exc:
+                console.print(f"Project memory suggestions skipped ({exc}).", markup=False, style="yellow")
         _print_usage(console, agent)
         _show_recovery(console, agent)
 
@@ -673,6 +802,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--plan",
         action="store_true",
         help="Start in read-only Plan Mode (blocks write/edit/bash until /build approves the plan)",
+    )
+    parser.add_argument("--memory-semantic", action="store_true",
+                        help="Batch excerpts of successful prompts and replies for review using the current model (implies --memory)")
+    parser.add_argument("--memory-batch-size", type=_positive_limit, default=6,
+                        help="Eligible prompts per semantic extraction call (default 6)")
+    parser.add_argument(
+        "--memory",
+        action="store_true",
+        help="Enable /memory and automatically retrieve matching project notes with local RAG",
     )
     parser.add_argument(
         "--rag",

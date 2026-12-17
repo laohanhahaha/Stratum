@@ -20,6 +20,7 @@ from .coding_summary import (
 from .diagnostics import DiffDiagnosticsHook, DiffDiagnosticsPlugin
 from .filesystem import FileSystemPlugin
 from .mcp import MCPPlugin
+from .memory import MemoryPlugin
 from .multi_agent import MultiAgentPlugin
 from .plan import PlanPlugin
 from .repo_map import RepoMapContributor, RepoMapPlugin
@@ -46,6 +47,7 @@ __all__ = [
     "FileSystemPlugin",
     "FileTrackingContributor",
     "MCPPlugin",
+    "MemoryPlugin",
     "MultiAgentPlugin",
     "PlanPlugin",
     "PluginAssemblyContext",

@@ -299,3 +299,53 @@ These figures describe compact JSON produced by the adapters. They exclude provi
 11. **Standard MCP client & tool integration (`stratum/mcp/`)**
     - Implements JSON-RPC 2.0 `initialize` / `notifications/initialized` / `tools/list` (paginated) / `tools/call` over both `stdio` (sanitized env subprocess) and Streamable `HTTP` (JSON + SSE frames + `Mcp-Session-Id` persistence).
     - Loads `.stratum/mcp.json` (overriding `~/.stratum/mcp.json`) and namespaces tools as `mcp__<server>__<tool>`. The static set is sorted in Zone A. Optional deferred definitions and tool results appear in Zone C.
+
+## Project memory across sessions
+
+The [append-only memory design](memory-injection.md) covers the multi-turn projection, preference order and refresh boundaries.
+
+[ProjectMemory](../src/stratum/memory.py) stores one short note per key in a workspace-local SQLite index. It reuses [KnowledgeStore](../src/stratum/rag/store.py) for atomic replacement, BM25 ranking, optional vector search and deletion. The host controls promotion of candidates into the project index. Document RAG has a separate database and lifecycle.
+
+The SDK host owns the store lifetime. Include [MemoryPlugin](../src/stratum/plugins/memory.py) in `extra_plugins` and keep the store open until the agent closes.
+
+```python
+from contextlib import closing
+from pathlib import Path
+
+from stratum.agent import CodingAgentConfig, build_coding_agent
+from stratum.ai import ModelSpec
+from stratum.memory import ProjectMemory
+from stratum.plugins import MemoryPlugin
+
+
+async def ask(cwd: Path, model: ModelSpec, question: str):
+    with closing(ProjectMemory(cwd)) as notes:
+        config = CodingAgentConfig(cwd=cwd, model=model, extra_plugins=[MemoryPlugin(notes)])
+        agent = build_coding_agent(config).session
+        try:
+            return await agent.prompt(question).result()
+        finally:
+            await agent.aclose()
+```
+
+Call `notes.save(key, text)` to add or replace a note of up to 1,000 characters. `notes.keys()`, `notes.search(query)` and `notes.forget(key)` support inspection and removal. Deleting a note leaves prior transcripts and model responses intact.
+
+The hook uses the first 2,000 characters of a new user prompt. It retrieves up to three whole notes within 512 estimated tokens by default, including the wrapper. The original user message stays in the session. After the window guard accepts the request, the hook saves the reference events in SQLite by session, compaction ID and message ID. It replays only visible anchors and revalidates them across tool calls. A regular update appends a replacement event. An expiration appends a revocation when possible. Forgetting deletes the associated reference events. Tool loops or tight budgets can force removal of obsolete blocks. The read-only `memory_search` tool returns up to five matches as an actual tool result, which is part of the transcript.
+
+Pass a `RankingPolicy` to `ProjectMemory(..., ranking=...)` to tune the bounded adjustment to reciprocal rank fusion. The default decay term has a 90-day half-life and a maximum penalty of 12%. Explicit use and verification feedback can boost a candidate by up to 4% and 10% respectively. Call `notes.feedback(key, version=note.version, verified=True)` after independent verification. Omit `verified` to record effective use. Retrieval alone has no effect on either counter. Updates reset feedback.
+
+The CLI keeps memory retrieval local even when `--embed-model` is set for documents. SDK hosts can pass `ProjectMemory(cwd, embedder=...)` to enable vector search fused with BM25. The embedding service receives saved notes and query text. Use the same embedding model for writes and searches. Save existing keys again to populate or refresh their vectors after a model change.
+
+### Local extraction, review and retention
+
+The CLI passes the latest `AgentEndEvent.messages` to `notes.suggest(messages)` after a completed Build Mode prompt. SDK hosts can pass the messages returned by `await agent.prompt(...).result()` after checking for a completed run. The plugin handles retrieval independently of this review step.
+
+With `--memory-semantic` the CLI also feeds [SemanticBatch](../src/stratum/memory_semantic.py) up to 600 characters per user request and final answer. Batches run on the current model without tools. A separate usage record accounts for the call. A workspace revision captured when the batch starts prevents delayed candidates from replacing a newer write or reviving a forgotten key. Switching models, navigating branches and rolling back discard queued evidence.
+
+[Extraction rules](../src/stratum/memory_extraction.py) recognize single-line Chinese and English conventions, explicit requests such as `记住 tests: 测试命令是 python -m pytest -q`, and allowlisted test commands with successful shell metadata. The extractor ignores assistant prose, command output, multi-line prompts and some common secret patterns. The filter is heuristic. Check suggestions for sensitive data before saving. The CLI scans only the finished prompt's new messages, so restarting a session does not replay previous suggestions.
+
+`notes.pending()` returns candidates and the active note each would replace. The latest candidate per key stays in process memory. `notes.reject(key)` dismisses it. `notes.accept(key)` checks the reviewed state again in a SQLite write transaction. If another local session changed the note, or its deadline passed, the stale candidate is discarded. The index, note source, and expiration metadata are updated together. Earlier notes without metadata are treated as manual entries without expiration.
+
+`notes.save(key, text, ttl_seconds=3600)` sets a one-hour lifetime. `notes.update(key, text)` and accepted changes preserve the current deadline. `notes.expire(key, seconds)` changes it, and `notes.expire(key, None)` removes it while the note is active. Lookups filter expired keys before BM25 and vector candidate limits. `notes.prune()` removes expired rows from the index and metadata. Retention applies to the project index only. SQLite deletion does not guarantee secure erasure.
+
+The [offline evaluation](../evals/memory.py) reports key extraction accuracy, Recall@3, MRR@3, unrelated queries with hits, and lifecycle checks. It uses synthetic prompts with a single expected key per positive query. It exits unsuccessfully on a top-ranked mismatch or failed check. It measures local keyword retrieval and extraction, independently of model answer quality or embedding providers.

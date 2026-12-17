@@ -267,6 +267,13 @@ class HookPipeline:
             if changed is not None:
                 changed(session)
 
+    def run_request_accepted(self, session: AgentSession) -> None:
+        """Commit optional request projections only after the window guard succeeds."""
+        for _, hook in self._items:
+            accepted = getattr(hook, "on_request_accepted", None)
+            if accepted is not None:
+                accepted(session)
+
     def _setup(self, hook: HarnessHook, session: AgentSession) -> None:
         try:
             with self._phase(hook, "on_setup"):

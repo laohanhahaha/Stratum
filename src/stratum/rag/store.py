@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
 import sqlite3
 import struct
 import threading
-from collections.abc import Sequence
+from collections.abc import Collection, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
+
+from stratum.context.token_counter import estimate_text_tokens
 
 from .chunker import DocChunk, chunk_document
 
@@ -85,8 +89,9 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
-def _build_fts_query(raw_query: str) -> str:
-    tokens = FTS_TOKEN_RE.findall(normalize_for_fts(raw_query))
+def _build_fts_query(raw_query: str, stop_words: Collection[str] = ()) -> str:
+    tokens = [token for token in FTS_TOKEN_RE.findall(normalize_for_fts(raw_query))
+              if token.casefold() not in stop_words]
     if not tokens:
         return ""
     # Deduplicate while preserving order; join with OR so partial multi-term queries still rank cleanly
@@ -114,6 +119,17 @@ class KnowledgeStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    @contextmanager
+    def transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        """Group local metadata and index changes under a single SQLite commit."""
+        with self._lock:
+            if self._conn.in_transaction:
+                yield self._conn
+                return
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield self._conn
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -161,12 +177,26 @@ class KnowledgeStore:
             return False, int(row["chunk_count"])
 
         chunks = chunk_document(resolved, doc_path, max_chars=max_chars)
+        self._replace_chunks(doc_path, file_sha, chunks)
+        return True, len(chunks)
+
+    def index_text(self, key: str, text: str) -> None:
+        """Replace a short logical document, keeping its key and body searchable together."""
+        digest = hashlib.sha256(text.encode()).hexdigest()[:24]
+        chunk = DocChunk(
+            chunk_id="text:" + hashlib.sha256(key.encode()).hexdigest(),
+            doc_path=key, chunk_index=0, page=None, heading_path=key,
+            content=text, token_estimate=estimate_text_tokens(text),
+        )
+        self._replace_chunks(key, digest, [chunk])
+
+    def _replace_chunks(self, doc_path: str, file_sha: str, chunks: Sequence[DocChunk]) -> None:
         vectors: list[bytes | None] = [None] * len(chunks)
         if self.embedder is not None and chunks:
             raw_vecs = self.embedder.embed([f"{c.heading_path}\n{c.content}" for c in chunks])
             vectors = [_pack_vector(v) for v in raw_vecs]
 
-        with self._lock, self._conn:
+        with self.transaction():
             old_ids = [
                 r["chunk_id"]
                 for r in self._conn.execute("SELECT chunk_id FROM chunks WHERE doc_path = ?", (doc_path,)).fetchall()
@@ -212,7 +242,6 @@ class KnowledgeStore:
                 """,
                 (doc_path, file_sha, len(chunks), datetime.now(UTC).isoformat()),
             )
-        return True, len(chunks)
 
     def index_path(self, target: Path, *, root: Path | None = None, max_chars: int = 1_800) -> IndexStats:
         """Index a single file or recursively index all supported docs (.md/.txt/.rst/.pdf) under a directory."""
@@ -247,13 +276,17 @@ class KnowledgeStore:
         top_k: int = 5,
         doc_filter: str | None = None,
         rrf_k: int = 60,
+        min_vector_similarity: float | None = None,
+        exclude_paths: Collection[str] = (),
+        stop_words: Collection[str] = (),
     ) -> list[SearchHit]:
         """Hybrid search combining SQLite FTS5 BM25 and optional dense cosine similarity via RRF."""
         bm25_ranks: dict[str, int] = {}
         vector_ranks: dict[str, int] = {}
         candidate_limit = max(top_k * 4, 20)
 
-        fts_expr = _build_fts_query(query)
+        excluded = json.dumps(list(exclude_paths)) if exclude_paths else None
+        fts_expr = _build_fts_query(query, stop_words)
         if fts_expr:
             sql = (
                 "SELECT f.chunk_id, bm25(chunks_fts, 2.0, 1.0) AS rank_score "
@@ -264,6 +297,9 @@ class KnowledgeStore:
             if doc_filter:
                 sql += "AND c.doc_path LIKE ? "
                 params.append(f"%{doc_filter}%")
+            if excluded:
+                sql += "AND c.doc_path NOT IN (SELECT value FROM json_each(?)) "
+                params.append(excluded)
             sql += "ORDER BY rank_score ASC LIMIT ?"
             params.append(candidate_limit)
             rows = self._conn.execute(sql, params).fetchall()
@@ -277,9 +313,14 @@ class KnowledgeStore:
             if doc_filter:
                 vec_sql += " AND doc_path LIKE ?"
                 vec_params.append(f"%{doc_filter}%")
+            if excluded:
+                vec_sql += " AND doc_path NOT IN (SELECT value FROM json_each(?))"
+                vec_params.append(excluded)
             scored: list[tuple[float, str]] = []
             for row in self._conn.execute(vec_sql, vec_params).fetchall():
                 sim = _cosine_similarity(q_vec, _unpack_vector(row["embedding"]))
+                if min_vector_similarity is not None and sim < min_vector_similarity:
+                    continue
                 scored.append((sim, str(row["chunk_id"])))
             scored.sort(key=lambda pair: -pair[0])
             for rank_idx, (_sim, cid) in enumerate(scored[:candidate_limit], start=1):
@@ -396,7 +437,7 @@ class KnowledgeStore:
 
     def delete_document(self, doc_path: str) -> bool:
         """Atomically delete a document and all of its chunks/FTS entries."""
-        with self._lock, self._conn:
+        with self.transaction():
             row = self._conn.execute("SELECT 1 FROM documents WHERE doc_path = ?", (doc_path,)).fetchone()
             if row is None:
                 return False

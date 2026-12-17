@@ -1137,6 +1137,7 @@ class AgentSession:
                 raise
             self.session.finish_pending_prompt()
             accepted()
+            self.hooks.run_request_accepted(self)
             return request
 
         def guard_fallback(request: LLMRequest) -> bool:
