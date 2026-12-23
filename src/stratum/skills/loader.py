@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from stratum.text_search import BM25CapabilityIndex, CapabilityMetadata
+
 SkillSourceScope = Literal["project", "user", "custom"]
 
 BUNDLED_RESOURCE_DIRS = ("references", "templates", "scripts", "assets")
@@ -23,6 +25,7 @@ class SkillMetadata:
     scope: SkillSourceScope
     tags: tuple[str, ...] = ()
     resources: tuple[str, ...] = ()
+    version: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +175,8 @@ class SkillRegistry:
 
                 raw_tags = parsed.fields.get("tags")
                 tags = tuple(raw_tags) if isinstance(raw_tags, list) else ((raw_tags,) if isinstance(raw_tags, str) and raw_tags else ())
+                raw_version = parsed.fields.get("version")
+                version = raw_version.strip() if isinstance(raw_version, str) and raw_version.strip() else None
                 skill_dir = skill_file.parent.resolve()
                 discovered[name] = SkillMetadata(
                     name=name,
@@ -181,6 +186,7 @@ class SkillRegistry:
                     scope=scope,
                     tags=tags,
                     resources=_discover_bundled_resources(skill_dir),
+                    version=version,
                 )
 
         return cls(skills=discovered, diagnostics=diagnostics)
@@ -193,6 +199,24 @@ class SkillRegistry:
 
     def get(self, name: str) -> SkillMetadata | None:
         return self._skills.get(name)
+
+    def refresh_from(self, other: SkillRegistry) -> None:
+        """Replace discovered metadata in-place so existing skill tools see newly installed skills."""
+        self._skills = dict(other._skills)
+        self.diagnostics = other.diagnostics
+
+    def search(self, query: str, *, limit: int | None = None) -> list[SkillMetadata]:
+        """Rank matching skills locally using the shared weighted BM25 capability index."""
+        items = [
+            CapabilityMetadata(
+                name=meta.name,
+                description=meta.description,
+                keywords=meta.tags,
+            )
+            for meta in self.list_skills()
+        ]
+        index = BM25CapabilityIndex(items)
+        return [self._skills[name] for _score, name in index.search(query, limit=limit)]
 
     def render_catalog(self) -> str:
         """

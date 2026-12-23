@@ -210,6 +210,8 @@ class AgentLoopConfig:
     tool_router: ToolRouter | None = None
     take_steering: Callable[[], UserMessage | None] | None = None
     has_steering: Callable[[], bool] | None = None
+    llm_timeout_sec: float | None = None
+    tool_timeout_sec: float | None = None
 
     def __post_init__(self) -> None:
         tools = tuple(self.tools)

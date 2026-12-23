@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import sqlite3
 import struct
 import threading
@@ -18,29 +17,12 @@ from pathlib import Path
 from typing import Protocol
 
 from stratum.context.token_counter import estimate_text_tokens
+from stratum.text_search import FTS_TOKEN_RE, normalize_for_fts
 
 from .chunker import DocChunk, chunk_document
 
 SUPPORTED_DOC_EXTENSIONS = {".md", ".txt", ".rst", ".pdf"}
 SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".stratum", "dist", "build"}
-FTS_TOKEN_RE = re.compile(r"[0-9A-Za-z_\-\u4e00-\u9fff]+")
-CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
-
-
-def normalize_for_fts(text: str) -> str:
-    """
-    Preserve ASCII technical identifiers verbatim (e.g. TIM2_CR1, 0x40000000) while expanding
-    contiguous CJK runs into overlapping bigrams so SQLite FTS5 unicode61 recalls unspaced Chinese.
-    """
-
-    def _expand_cjk(match: re.Match[str]) -> str:
-        run = match.group(0)
-        if len(run) == 1:
-            return f" {run} "
-        bigrams = " ".join(run[i : i + 2] for i in range(len(run) - 1))
-        return f" {bigrams} "
-
-    return CJK_RUN_RE.sub(_expand_cjk, text)
 
 
 class Embedder(Protocol):

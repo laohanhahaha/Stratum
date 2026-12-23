@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .client import MCP_PROTOCOL_VERSION
+from .client import MCP_PROTOCOL_VERSION, MCPToolInfo
 
 _BIN_OPS: dict[type[ast.operator], Any] = {
     ast.Add: operator.add,
@@ -182,6 +182,22 @@ class DemoMCPServer:
             "id": req_id,
             "result": {"content": [{"type": "text", "text": text}], "isError": True},
         }
+
+
+def demo_mcp_tool_manifest(server_name: str = "demo") -> tuple[MCPToolInfo, ...]:
+    """Return local tool manifest entries matching DemoMCPServer.TOOLS without spawning a subprocess."""
+    return tuple(
+        MCPToolInfo(
+            server_name=server_name,
+            name=str(item["name"]),
+            description=str(item["description"]),
+            input_schema=dict(item["inputSchema"]),
+        )
+        for item in DemoMCPServer.TOOLS
+    )
+
+
+DEMO_MCP_TOOL_MANIFEST: tuple[MCPToolInfo, ...] = demo_mcp_tool_manifest("demo")
 
 
 def run_stdio_server() -> int:

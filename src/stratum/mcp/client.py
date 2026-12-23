@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -18,6 +19,14 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 
 
 @dataclass(frozen=True, slots=True)
+class MCPToolInfo:
+    server_name: str
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class MCPServerConfig:
     name: str
     transport: MCPTransport = "stdio"
@@ -27,14 +36,10 @@ class MCPServerConfig:
     url: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
     timeout_sec: float = 30.0
-
-
-@dataclass(frozen=True, slots=True)
-class MCPToolInfo:
-    server_name: str
-    name: str
-    description: str
-    input_schema: dict[str, Any]
+    description: str = ""
+    tools: tuple[MCPToolInfo, ...] = ()
+    auth_env: tuple[str, ...] = ()
+    version: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,8 +139,16 @@ class StdioMCPClient:
         assert self.config.command is not None
         env = sanitize_environment(self.cwd, config=SandboxConfig(mode="local"), prepend_venv_bin=True)
         env.update(self.config.env)
+        cmd = self.config.command
+        if (
+            cmd in ("python", "python3")
+            and len(self.config.args) >= 2
+            and self.config.args[0] == "-m"
+            and self.config.args[1].startswith("stratum.")
+        ):
+            cmd = sys.executable
         self._proc = await asyncio.create_subprocess_exec(
-            self.config.command,
+            cmd,
             *self.config.args,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,

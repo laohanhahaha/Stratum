@@ -1,0 +1,10 @@
+{
+  "version": "1.0.0",
+  "transport": "http",
+  "description": "Optional CAD drawing export MCP service (requires host configuration and credential).",
+  "auth_env": ["STRATUM_CAD_API_KEY"],
+  "manual_steps": [
+    "Configure the local or private CAD MCP endpoint URL in .stratum/mcp.json under mcpServers.cad.url.",
+    "Provide STRATUM_CAD_API_KEY through the host environment or secret manager (never commit secrets)."
+  ]
+}

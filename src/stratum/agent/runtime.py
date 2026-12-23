@@ -186,6 +186,11 @@ class RuntimeContext:
     build_child_hooks: Callable[[Any, str | None], Sequence[HarnessHook]] | None = None
     jobs: JobManager | None = None
     has_spend_limit: Callable[[], bool] | None = None
+    parent_session_id: str = ""
+    notify_parent: Callable[[str], asyncio.Future[bool] | None] | None = None
+    is_parent_idle: Callable[[], bool] | None = None
+    wake_parent: Callable[[str], asyncio.Future[list[LLMMessage]] | None] | None = None
+    is_budget_exhausted: Callable[[], bool] | None = None
 
 
 class AgentSession:
@@ -233,6 +238,8 @@ class AgentSession:
         usage_ledger: UsageLedger | None = None,
         max_background_jobs: int = 3,
         trace: TraceRecorder | None = None,
+        llm_timeout_sec: float | None = None,
+        tool_timeout_sec: float | None = None,
     ) -> None:
         self.model = model
         contributors = list(context_contributors)
@@ -312,6 +319,8 @@ class AgentSession:
         self.thinking_level: ThinkingLevel = thinking_level
         self.tool_execution_mode: ToolExecutionMode = tool_execution_mode
         self.max_turns = self.budget_config.max_turns
+        self.llm_timeout_sec = llm_timeout_sec
+        self.tool_timeout_sec = tool_timeout_sec
         self.build_request = build_request
         self.before_tool_call = before_tool_call
         self.after_tool_call = after_tool_call
@@ -470,6 +479,18 @@ class AgentSession:
         if self._inbox:
             self._inbox.close()
         await self.jobs.aclose()
+        for hook in self.hooks.all():
+            hook_close = getattr(hook, "aclose", None)
+            if hook_close is not None:
+                res = hook_close()
+                if inspect.isawaitable(res):
+                    await res
+        if self._tool_router is not None:
+            closer = getattr(self._tool_router, "aclose", None)
+            if closer is not None:
+                res = closer()
+                if inspect.isawaitable(res):
+                    await res
 
     def interrupt(self, reason: str) -> None:
         if self._active_cancel is not None and not self._active_cancel.is_set():
@@ -483,6 +504,11 @@ class AgentSession:
     def tools(self) -> tuple[AgentTool, ...]:
         """Immutable ordered snapshot of tools currently visible to the model and executor."""
         return self._tool_catalog.snapshot()
+
+    @property
+    def tool_router(self) -> ToolRouter | None:
+        """Read-only accessor for the active deferred capability router, if installed."""
+        return self._tool_router
 
     def _check_capabilities_mutable(self) -> None:
         if self.is_running:
@@ -584,6 +610,14 @@ class AgentSession:
             self._refresh_guidance()
         return removed
 
+    def remove_static_guidance_for_owner(self, owner: str) -> int:
+        """Remove all static Zone A guidance blocks owned by `owner` between prompts."""
+        self._check_capabilities_mutable()
+        removed = self._guidance_catalog.remove_owner(owner)
+        if removed > 0:
+            self._refresh_guidance()
+        return removed
+
     def _release_owner_resources(self, owner: str) -> None:
         """Release all tools and static guidance owned by `owner` (called on hook teardown/rollback)."""
         self._tool_catalog.remove_owner(owner)
@@ -628,6 +662,24 @@ class AgentSession:
             if self.checkpoint_manager is not None and hasattr(self.checkpoint_manager, "capture_before_write"):
                 self.checkpoint_manager.capture_before_write(path, anchor_entry_id=anchor_entry_id)
 
+        def _notify_parent_steering(text: str) -> asyncio.Future[bool] | None:
+            if (
+                not self._closed
+                and self._inbox is not None
+                and self._operation_active()
+                and self._active_cancel is not None
+                and not self._active_cancel.is_set()
+            ):
+                return self._inbox.add(text)
+            return None
+
+        def _wake_parent(text: str) -> asyncio.Future[list[LLMMessage]] | None:
+            if self._closed or self.is_running or self._sync_compaction is not None:
+                return None
+            if self.session.run and self.session.run.resumable:
+                return None
+            return self.enqueue(text)
+
         return RuntimeContext(
             cwd=Path(self.session.header.cwd),
             model=self.model,
@@ -657,6 +709,11 @@ class AgentSession:
                 self.budget_config.max_total_tokens is not None or self.budget_config.max_cost_usd is not None
                 or bool(self.session.run and any(self.session.run.limits.get(key) is not None for key in ("max_total_tokens", "max_cost_usd")))
             ),
+            parent_session_id=self.session.header.id,
+            notify_parent=_notify_parent_steering,
+            is_parent_idle=lambda: not self._closed and not self.is_running and self._sync_compaction is None,
+            wake_parent=_wake_parent,
+            is_budget_exhausted=lambda: bool(self.session.run and self.session.run.status == "budget_exhausted"),
         )
 
     @property
@@ -1218,6 +1275,8 @@ class AgentSession:
             on_message_complete=_persist,
             take_steering=inbox.take,
             has_steering=inbox.waiting,
+            llm_timeout_sec=self.llm_timeout_sec,
+            tool_timeout_sec=self.tool_timeout_sec,
             trace=self.trace,
         )
 

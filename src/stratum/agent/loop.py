@@ -45,6 +45,7 @@ from .types import (
     ToolRoute,
     TurnEndEvent,
     TurnStartEvent,
+    is_read_only_tool,
 )
 
 
@@ -137,11 +138,44 @@ async def _execute_single_tool(
         if tool is None:
             result = AgentToolResult.text(f"Unknown tool: {tool_call.name}", is_error=True)
         else:
+            deadline = asyncio.timeout(config.tool_timeout_sec)
             try:
                 if route.authorized is not None and not route.authorized():
                     result = AgentToolResult.text("Capability revoked.", is_error=True, details={"blocked": True})
                 else:
-                    result = await tool.execute(tool_call.arguments, cancel_event=cancel_event)
+                    async with deadline:
+                        result = await tool.execute(tool_call.arguments, cancel_event=cancel_event)
+            except TimeoutError as exc:
+                uncertain = not is_read_only_tool(tool)
+                if config.tool_timeout_sec is not None and deadline.expired():
+                    reason = f"Tool '{tool_call.name}' timed out after {config.tool_timeout_sec:.2f}s."
+                    timeout_source = "framework"
+                else:
+                    detail_txt = str(exc).strip()
+                    reason = (
+                        f"Tool '{tool_call.name}' timed out ({detail_txt})."
+                        if detail_txt
+                        else f"Tool '{tool_call.name}' raised TimeoutError."
+                    )
+                    timeout_source = "tool"
+                reconciliation_id = f"rec_{tool_call.id}" if uncertain else None
+                result = AgentToolResult.text(
+                    (
+                        f"{reason} "
+                        + (
+                            f"Side effects are unknown (reconciliation_id={reconciliation_id}); inspect current state before retrying."
+                            if uncertain
+                            else "Operation is read-only and safe to retry."
+                        )
+                    ),
+                    is_error=True,
+                    details={
+                        "timed_out": True,
+                        "timeout_source": timeout_source,
+                        "outcome_unknown": uncertain,
+                        "reconciliation_id": reconciliation_id,
+                    },
+                )
             except Exception as exc:
                 result = AgentToolResult.text(f"Tool '{tool_call.name}' failed: {exc}", is_error=True)
 
@@ -322,18 +356,43 @@ async def run_agent_loop(
                             cancel_event=cancel_event,
                         )
                     try:
-                        async for ev in stream:
-                            if ttft_ms is None and isinstance(
-                                ev,
-                                (TextDeltaEvent, ThinkingDeltaEvent, ToolCallStartEvent, ToolCallDeltaEvent),
-                            ):
-                                ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
-                            await _maybe_await(emit(AssistantStreamForwardEvent(event=ev)))
+                        if config.llm_timeout_sec is not None:
+                            async with asyncio.timeout(config.llm_timeout_sec):
+                                async for ev in stream:
+                                    if ttft_ms is None and isinstance(
+                                        ev,
+                                        (TextDeltaEvent, ThinkingDeltaEvent, ToolCallStartEvent, ToolCallDeltaEvent),
+                                    ):
+                                        ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
+                                    await _maybe_await(emit(AssistantStreamForwardEvent(event=ev)))
+                                assistant_msg = await stream.result()
+                        else:
+                            async for ev in stream:
+                                if ttft_ms is None and isinstance(
+                                    ev,
+                                    (TextDeltaEvent, ThinkingDeltaEvent, ToolCallStartEvent, ToolCallDeltaEvent),
+                                ):
+                                    ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
+                                await _maybe_await(emit(AssistantStreamForwardEvent(event=ev)))
+                            assistant_msg = await stream.result()
+                    except TimeoutError:
+                        await stream.aclose()
+                        timeout_desc = (
+                            f"{config.llm_timeout_sec:.2f}s"
+                            if config.llm_timeout_sec is not None
+                            else "configured limit"
+                        )
+                        assistant_msg = AssistantMessage(
+                            content=(),
+                            provider=request.model.provider,
+                            model=request.model.model_id,
+                            api=request.model.api,
+                            stop_reason="error",
+                            error_message=f"LLM request timed out after {timeout_desc}.",
+                        )
                     except asyncio.CancelledError:
                         await stream.aclose()
                         raise
-
-                    assistant_msg = await stream.result()
                     if llm_span is not None:
                         u = assistant_msg.usage
                         used_model = next((candidate for candidate in (request.model, *config.fallback_models)

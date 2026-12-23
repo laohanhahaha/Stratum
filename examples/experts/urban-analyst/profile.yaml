@@ -1,0 +1,15 @@
+schema_version: 1
+id: urban-analyst
+name: 城市空间分析顾问
+version: 1.0.0
+description: 共享空间规划规范的城市用地指标核查与定量测算
+icon: 🧭
+tags: [urban, 空间规划, 指标测算]
+instructions: PROFILE.md
+activation: explicit
+deliverables:
+  - 容积率、绿地率与公共设施配建核查表
+  - 定量测算步骤与假设边界说明
+dependencies:
+  - {kind: skill, id: spatial-planning, version: '>=1,<2', level: required}
+  - {kind: mcp, id: demo, level: optional, feature: 本地数值测算}

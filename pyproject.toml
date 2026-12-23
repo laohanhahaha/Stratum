@@ -17,6 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+web = ["fastapi>=0.115", "uvicorn>=0.32", "wsproto>=1.2"]
 codeintel = [
     "tree-sitter>=0.23.0",
     "tree-sitter-python>=0.23.0",
@@ -40,6 +41,7 @@ dev = [
 ]
 
 [project.scripts]
+stratum-web = "stratum.web:main"
 stratum = "stratum.cli.main:main"
 stratum-rag-mcp = "stratum.rag.mcp_server:main"
 

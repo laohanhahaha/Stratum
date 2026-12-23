@@ -1,0 +1,17 @@
+schema_version: 1
+id: architect
+name: 建筑设计师
+version: 1.0.0
+description: 空间规划、概念方案与可选图纸导出
+icon: 🏛️
+tags: [architecture, 空间规划, 概念方案]
+instructions: PROFILE.md
+activation: explicit
+deliverables:
+  - 空间功能分区与面积建议
+  - 动线、采光与通风概念方案
+  - 必要时按需加载空间规划技能或可选 CAD 导出能力
+dependencies:
+  - {kind: skill, id: spatial-planning, version: '>=1,<2', level: required}
+  - {kind: skill, id: pdf, level: recommended, feature: PDF 方案导出}
+  - {kind: mcp, id: cad, level: optional, feature: CAD 导出}

@@ -1,0 +1,23 @@
+{
+  "version": "1.0.0",
+  "transport": "stdio",
+  "command": "python",
+  "args": ["-m", "stratum.mcp.demo_server"],
+  "description": "Built-in local stdio demo MCP server for deterministic arithmetic and scratchpad tests.",
+  "tools": [
+    {
+      "name": "eval_math",
+      "description": "Safely evaluate an arithmetic expression using AST parsing (no eval).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "expression": {
+            "type": "string",
+            "description": "Arithmetic expression, e.g. '(12 + 8) * 3'."
+          }
+        },
+        "required": ["expression"]
+      }
+    }
+  ]
+}

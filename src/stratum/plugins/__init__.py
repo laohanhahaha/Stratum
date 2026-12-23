@@ -2,7 +2,16 @@
 
 from .access import WorkspaceAccessPlugin
 from .base import BasePlugin, CapabilityPlugin, PluginAssemblyContext
-from .capabilities import CapabilityDiscoveryPlugin, CapabilityRegistry
+from .capabilities import (
+    CapabilityDiscoveryPlugin,
+    CapabilityKind,
+    CapabilityLifecycleState,
+    CapabilityMatch,
+    CapabilityRegistry,
+    LazyCapability,
+    LazyMCPServerSpec,
+    SkillCapabilityEntry,
+)
 from .checkpoint import CheckpointHook, FileCheckpointPlugin
 from .code_search import CodeSearchPlugin
 from .coding_summary import (
@@ -34,6 +43,9 @@ __all__ = [
     "CODING_SUMMARY_POLICY",
     "BasePlugin",
     "CapabilityDiscoveryPlugin",
+    "CapabilityKind",
+    "CapabilityLifecycleState",
+    "CapabilityMatch",
     "CapabilityPlugin",
     "CapabilityRegistry",
     "CheckpointHook",
@@ -46,6 +58,8 @@ __all__ = [
     "FileOperations",
     "FileSystemPlugin",
     "FileTrackingContributor",
+    "LazyCapability",
+    "LazyMCPServerSpec",
     "MCPPlugin",
     "MemoryPlugin",
     "MultiAgentPlugin",
@@ -55,6 +69,7 @@ __all__ = [
     "RepoMapPlugin",
     "SessionRecallPlugin",
     "ShellPlugin",
+    "SkillCapabilityEntry",
     "SkillCatalogContributor",
     "SkillsPlugin",
     "WorkflowPlugin",

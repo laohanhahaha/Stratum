@@ -167,8 +167,16 @@ class JobManager:
                 else:
                     result = json.loads(json.dumps(value, allow_nan=False))
                     if job.kind == "subagent" and result["status"] != "completed":
-                        status = "cancelled" if result["status"] == "cancelled" else "failed"
-                        error = result.get("error") or result["status"]
+                        sub_status = result["status"]
+                        if sub_status == "cancelled":
+                            status = "cancelled"
+                        elif sub_status in ("timed_out", "stalled"):
+                            status = "timed_out"
+                        elif sub_status == "unknown":
+                            status = "unknown"
+                        else:
+                            status = "failed"
+                        error = result.get("error") or sub_status
         except asyncio.CancelledError:
             status = "cancelled"
         except TimeoutError:

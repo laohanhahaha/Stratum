@@ -10,6 +10,7 @@ from stratum.agent.multi_agent import (
     SubagentEventSink,
     SubagentRole,
 )
+from stratum.agent.supervisor import SupervisionConfig
 from stratum.ai.types import ModelSpec
 from stratum.tools.multi_agent import MultiAgentHook
 
@@ -37,6 +38,8 @@ class MultiAgentPlugin(BasePlugin):
         inject_guidance: bool = True,
         coordinator_guidance: str | None = None,
         child_hooks_factory: ChildHooksFactory | None = None,
+        supervision: SupervisionConfig | None = None,
+        default_blocked_timeout_sec: float | None = None,
     ) -> None:
         self.role_registry = role_registry
         self.max_concurrency = max_concurrency
@@ -48,6 +51,8 @@ class MultiAgentPlugin(BasePlugin):
         self.inject_guidance = inject_guidance
         self.coordinator_guidance = coordinator_guidance
         self.child_hooks_factory = child_hooks_factory
+        self.supervision = supervision
+        self.default_blocked_timeout_sec = default_blocked_timeout_sec
 
     def install(self, ctx: PluginAssemblyContext) -> None:
         hook = MultiAgentHook(
@@ -61,5 +66,7 @@ class MultiAgentPlugin(BasePlugin):
             inject_guidance=self.inject_guidance,
             coordinator_guidance=self.coordinator_guidance,
             child_hooks_factory=self.child_hooks_factory,
+            supervision=self.supervision,
+            default_blocked_timeout_sec=self.default_blocked_timeout_sec,
         )
         ctx.add_hook(hook, skip_if_present=True)

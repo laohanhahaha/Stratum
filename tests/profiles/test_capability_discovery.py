@@ -34,9 +34,11 @@ from stratum.context import CompactionSettings, compute_prefix_fingerprint
 from stratum.context.compaction import CompactionResult
 from stratum.mcp import MCPManager, MCPServerConfig
 from stratum.plugins import CapabilityDiscoveryPlugin, WorkspaceAccessPlugin
+from stratum.plugins.capabilities import CapabilityRegistry
 from stratum.policy import WorkspacePolicyGuard
 from stratum.profiles import AgentProfile, assemble_agent
 from stratum.session import SessionManager
+from stratum.text_search import CapabilityMetadata
 
 MODEL = ModelSpec("faux", "local", "faux")
 DONE = AssistantMessage((TextContent("ok"),), "faux", "local", "faux")
@@ -57,6 +59,19 @@ class Lookup:
     async def execute(self, args: dict[str, Any], *, cancel_event: asyncio.Event | None = None) -> AgentToolResult:
         self.calls.append(args)
         return AgentToolResult.text("document body")
+
+
+def test_relative_cutoff_uses_best_available_definition_that_fits() -> None:
+    best, other = Lookup("best"), Lookup("other")
+    metadata = {"best": CapabilityMetadata("best", "", aliases=("document",))}
+    allowed = {"best", "other"}
+    catalog = CapabilityRegistry([best, other], metadata=metadata, allowed=allowed.__contains__)
+    assert [d["name"] for d in catalog.search("document")] == ["best"]
+    allowed.remove("best")
+    assert [d["name"] for d in catalog.search("document")] == ["other"]
+    best.description = "document " * 2000
+    catalog = CapabilityRegistry([best, other], metadata=metadata)
+    assert [d["name"] for d in catalog.search("document")] == ["other"]
 
 
 def calls(*items: ToolCallContent) -> AssistantMessage:

@@ -43,6 +43,8 @@ KERNEL_MODULES: tuple[str, ...] = (
     "agent/resume.py",
     "agent/hooks.py",
     "agent/catalog.py",
+    "agent/child_channel.py",
+    "agent/supervisor.py",
     "agent/multi_agent.py",
     "agent/contracts.py",
     "agent/types.py",
@@ -73,6 +75,8 @@ FORBIDDEN_KERNEL_IMPORTS: tuple[str, ...] = (
     "stratum.skills",
     "stratum.mcp",
     "stratum.rag",
+    "stratum.resources",
+    "stratum.experts",
 )
 
 

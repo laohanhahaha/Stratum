@@ -196,6 +196,8 @@ class AnthropicMessagesAdapter:
                 async with http.stream("POST", url, headers=headers, json=payload) as resp:
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")
+                        if key:
+                            body = body.replace(key, "[redacted]")
                         stream.finish(make_error_message(request, f"HTTP {resp.status_code}: {body[:500]}"))
                         return
 

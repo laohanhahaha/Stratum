@@ -16,15 +16,7 @@ from pathlib import Path
 from prompt_toolkit import PromptSession
 from rich.console import Console
 
-from stratum.agent.assembly import CodingAgentConfig, build_coding_agent
-from stratum.agent.context_policy import (
-    ContextPolicy,
-    async_compaction,
-    compaction_only,
-    session_async_compaction,
-)
 from stratum.agent.hooks import HookExecutionError
-from stratum.agent.multi_agent import RoleRegistry
 from stratum.agent.runtime import AgentSession
 from stratum.agent.types import (
     AgentEndEvent,
@@ -35,35 +27,34 @@ from stratum.agent.types import (
     ToolExecutionStartEvent,
 )
 from stratum.ai.pricing import MODEL_CATALOG, resolve_model
-from stratum.ai.retry import RetryConfig
 from stratum.ai.types import (
     DoneEvent,
     ErrorEvent,
     TextDeltaEvent,
     ThinkingDeltaEvent,
 )
+from stratum.application import (
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_MCP_LOADING,
+    AgentFactory,
+    AgentOptions,
+    RagOptions,
+    WorkflowOptions,
+    WorkspaceResources,
+)
 from stratum.codeintel.repo_map import build_repo_map
-from stratum.context.compaction import CompactionSettings
-from stratum.mcp import MCPManager, MCPServerConfig
+from stratum.experts import (
+    ExpertManager,
+    ExpertSessionController,
+    parse_explicit_expert_command,
+)
 from stratum.memory import PendingNote, ProjectMemory
-from stratum.memory_semantic import SemanticBatch
-from stratum.plugins.base import CapabilityPlugin
-from stratum.plugins.capabilities import CapabilityDiscoveryPlugin
-from stratum.plugins.memory import MemoryPlugin
-from stratum.plugins.workflow import WorkflowPlugin, run_workflow
-from stratum.policy import ApprovalRequest, SandboxConfig, WorkspacePolicyGuard, create_sandbox
-from stratum.profiles.coding_roles import CODING_ROLE_SPECS
-from stratum.recovery import CheckpointManager
+from stratum.plugins.workflow import run_workflow
+from stratum.policy import ApprovalRequest
+from stratum.resources import LocalDirectorySource, ResourceManager
 from stratum.session.store import SessionManager
-from stratum.skills import SkillRegistry
 from stratum.tools import PlanTracker
 from stratum.workflow import DEFAULT_MAX_NODES, WorkflowState
-
-_COMPACTION_POLICIES: dict[str, ContextPolicy] = {
-    "sync": compaction_only,
-    "request": async_compaction,
-    "session": session_async_compaction,
-}
 
 
 def _print_usage(console: Console, agent: AgentSession) -> None:
@@ -282,6 +273,170 @@ _MEMORY_HELP = (
     "/memory pending | accept <key> | reject <key> | expire <key> <days|never> | forget <key> | forget-sensitive <key> | prune | used <key> | verify <key>"
 )
 
+_EXPERT_HELP = (
+    "/expert list | show <id> | import <dir> | check <id> | plan <id> | install <id> | use <id_or_name> | exit | status"
+)
+
+
+async def _expert_command(
+    console: Console,
+    controller: ExpertSessionController | None,
+    expert_manager: ExpertManager,
+    resource_manager: ResourceManager,
+    prompt_session: PromptSession[str],
+    line: str,
+) -> None:
+    parts = line.split(maxsplit=2)
+    if len(parts) < 2:
+        console.print(_EXPERT_HELP, markup=False)
+        return
+    action = parts[1].strip().lower()
+    arg = parts[2].strip() if len(parts) == 3 else ""
+
+    if action == "list":
+        expert_manager.refresh()
+        experts = expert_manager.list_experts()
+        if not experts:
+            console.print("[dim](no experts found in .stratum/experts or ~/.stratum/experts)[/dim]")
+            return
+        active_id = controller.active_expert.id if controller and controller.active_expert else None
+        for exp in experts:
+            marker = " [green]*active*[/green]" if exp.id == active_id else ""
+            dep_report = resource_manager.check_dependencies(exp.dependencies, consumer_id=exp.consumer_id)
+            badge = "ready" if dep_report.can_activate else f"missing:{len(dep_report.blocking_issues)}"
+            console.print(
+                f"  [bold]{exp.id}[/bold] · {exp.name} (v{exp.version}, {exp.source_scope}, {badge}){marker} — {exp.description}"
+            )
+        return
+
+    if action == "status":
+        active = controller.active_expert if controller else None
+        if active is None:
+            console.print("Active identity: general assistant (no expert active).")
+        else:
+            console.print(f"Active expert: {active.name} ({active.id} v{active.version})", markup=False)
+        return
+
+    if action == "exit":
+        if controller is None:
+            console.print("Expert controller unavailable in this session.", style="yellow")
+            return
+        res = controller.exit_expert()
+        console.print(res.message, markup=False, style="green" if res.ok else "red")
+        return
+
+    if not arg:
+        console.print(_EXPERT_HELP, markup=False)
+        return
+
+    if action == "import":
+        imported = expert_manager.import_expert(Path(arg))
+        console.print(
+            f"Imported expert '{imported.name}' ({imported.id} v{imported.version}) into project experts.",
+            markup=False,
+            style="green",
+        )
+        return
+
+    if action == "show":
+        expert_manager.refresh()
+        manifest = expert_manager.get(arg)
+        if manifest is None:
+            console.print(f"Unknown expert '{arg}'.", markup=False, style="red")
+            return
+        console.print(f"{manifest.name} ({manifest.id} v{manifest.version}) · {manifest.description}", markup=False)
+        if manifest.tags:
+            console.print(f"Tags: {', '.join(manifest.tags)}", markup=False)
+        for dep in manifest.dependencies:
+            ver = f" ({dep.version})" if dep.version else ""
+            feat = f" [{dep.feature}]" if dep.feature else ""
+            console.print(f"  dep {dep.level}: {dep.kind}:{dep.id}{ver}{feat}", markup=False)
+        return
+
+    if action == "check":
+        expert_manager.refresh()
+        report = expert_manager.check_dependencies(arg, resource_manager)
+        console.print(f"Can activate '{arg}': {report.can_activate}", markup=False)
+        for item in report.items:
+            console.print(
+                f"  [{item.status}] {item.spec.kind}:{item.spec.id} ({item.spec.level}) — {item.impact}",
+                markup=False,
+            )
+            for step in item.resolution_steps:
+                console.print(f"    -> {step}", markup=False, style="dim")
+        return
+
+    if action in ("plan", "install"):
+        expert_manager.refresh()
+        plan = expert_manager.plan_dependencies(arg, resource_manager)
+        console.print(plan.summary, markup=False)
+        for item in plan.items:
+            console.print(
+                f"  [{item.action}] {item.key} ({item.level}) target={item.target_version or '-'} "
+                f"source={item.source_id or '-'} — {item.reason}",
+                markup=False,
+            )
+            for step in item.manual_steps:
+                console.print(f"    manual: {step}", markup=False, style="yellow")
+        if action == "plan":
+            return
+        if not plan.executable:
+            console.print("Plan cannot be applied automatically; resolve conflicts/manual items first.", style="red")
+            return
+        answer = (await prompt_session.prompt_async("Apply this resource plan? [y/N] ")).strip().lower()
+        if answer not in ("y", "yes"):
+            console.print("Installation cancelled.")
+            return
+        applied = resource_manager.apply_plan(plan, confirmed=True)
+        if applied.applied:
+            if controller is not None:
+                controller.refresh_runtime_capabilities()
+            console.print(
+                f"Applied: installed={list(applied.installed)} updated={list(applied.updated)} reused={list(applied.reused)}",
+                markup=False,
+                style="green",
+            )
+        else:
+            console.print(f"Install failed (rolled back={applied.rolled_back}): {applied.error}", markup=False, style="red")
+        return
+
+    if action == "use":
+        if controller is None:
+            console.print("Expert switching unavailable in this session.", style="yellow")
+            return
+        res = controller.activate(arg)
+        console.print(res.message, markup=False, style="green" if res.ok else "yellow")
+        for warn in res.warnings:
+            console.print(f"  warning: {warn}", markup=False, style="yellow")
+        if res.plan is not None:
+            console.print(f"  {res.plan.summary} (run `/expert install {arg}` to apply)", markup=False)
+        if res.disambiguation_choices:
+            for choice in res.disambiguation_choices:
+                console.print(f"  - {choice}", markup=False)
+        return
+
+    console.print(_EXPERT_HELP, markup=False)
+
+
+def _resources_command(resource_manager: ResourceManager, line: str) -> str:
+    parts = line.split()
+    if len(parts) == 2 and parts[1] == "prune":
+        removed = resource_manager.prune_unreferenced()
+        return (
+            f"Removed unreferenced managed resources: {', '.join(removed)}"
+            if removed
+            else "No unreferenced managed resources to remove."
+        )
+    records = resource_manager.list_resources()
+    if not records:
+        return "(no resources discovered)"
+    lines = [
+        f"{rec.kind}:{rec.id} v{rec.version or '-'} [{rec.status}] scope={rec.source_scope} "
+        f"managed={rec.managed} consumers={list(rec.consumers)}"
+        for rec in records
+    ]
+    return "\n".join(lines)
+
 
 def _preview_note(candidate: PendingNote) -> str:
     item = candidate.suggestion
@@ -365,13 +520,22 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
         args.workflow_max_nodes = saved.get("workflow_max_nodes", DEFAULT_MAX_NODES)
     if args.workflow_concurrency is None:
         args.workflow_concurrency = saved.get("workflow_concurrency", 3)
-    loading = args.mcp_loading or saved.get("mcp_loading", "static")
+    use_general = bool(getattr(args, "general", False) or getattr(args, "expert", None))
+    default_loading = "deferred" if use_general else DEFAULT_MCP_LOADING
+    loading = args.mcp_loading or saved.get("mcp_loading", default_loading)
     pinned = set(args.mcp_pin if args.mcp_pin is not None else saved.get("mcp_pin", []))
     if args.mcp_pin and loading != "deferred":
         raise ValueError("Use --mcp-loading deferred with --mcp-pin.")
+    if loading != "deferred":
+        pinned.clear()
     args.sandbox = args.sandbox or saved.get("sandbox_mode", "local")
     if args.max_context_tokens is None:
         args.max_context_tokens = saved.get("max_context_tokens")
+    max_retries = (
+        args.max_retries
+        if args.max_retries is not None
+        else saved.get("max_retries", DEFAULT_MAX_RETRIES)
+    )
 
     prompt_session: PromptSession[str] = PromptSession()
 
@@ -380,39 +544,9 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
         answer = (await prompt_session.prompt_async("Allow this command? [y/N] ")).strip().lower()
         return answer in ("y", "yes")
 
-    skill_registry = SkillRegistry.discover(cwd)
-    checkpoint_mgr = CheckpointManager(cwd)
     plan_tracker = PlanTracker()
-    policy_guard = WorkspacePolicyGuard(cwd, approval_callback=_confirm_tool, plan_mode=args.plan)
-    mcp_manager = MCPManager(cwd)
-    resources.push_async_callback(mcp_manager.close_all)
-    mcp_failures = await mcp_manager.connect_from_configs()
-    for sname, err in mcp_failures.items():
-        console.print(f"[yellow]MCP '{sname}' failed to connect:[/yellow] {err}")
-
-    if (args.rag or args.embed_model) and not any(s["name"] == "rag" for s in mcp_manager.list_servers()):
-        rag_args = ["-m", "stratum.rag.mcp_server", "--cwd", str(cwd)]
-        if args.embed_model:
-            rag_args.extend(["--embed-model", args.embed_model])
-        if args.embed_base_url:
-            rag_args.extend(["--embed-base-url", args.embed_base_url])
-        if args.embed_dim is not None:
-            rag_args.extend(["--embed-dim", str(args.embed_dim)])
-        try:
-            await mcp_manager.connect(
-                MCPServerConfig(name="rag", transport="stdio", command=sys.executable, args=tuple(rag_args))
-            )
-        except Exception as exc:
-            console.print(f"[yellow]RAG MCP server failed to start:[/yellow] {exc}")
-
-    sandbox = create_sandbox(
-        cwd,
-        SandboxConfig(
-            mode=args.sandbox,
-            docker_image=args.docker_image,
-            allow_network=args.sandbox_network,
-        ),
-    )
+    ws_resources = WorkspaceResources(cwd)
+    resources.push_async_callback(ws_resources.aclose)
 
     def _cli_subagent_sink(ev: dict[str, object]) -> None:
         etype = ev.get("type")
@@ -424,78 +558,133 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
                 f"turns={ev.get('turns')} tokens={ev.get('total_tokens')} time={ev.get('duration_ms')}ms"
             )
 
-    plugins: list[CapabilityPlugin] = []
-    memory = None
-    semantic = None
-    if args.memory or args.memory_semantic:
-        try:
-            memory = ProjectMemory(cwd)
-        except sqlite3.Error as exc:
-            raise ValueError(f"Cannot open project memory: {exc}") from exc
-        resources.callback(memory.close)
-        if args.memory_semantic:
-            semantic = SemanticBatch(memory, batch_size=args.memory_batch_size)
-        plugins.append(MemoryPlugin(memory))
-        console.print(_MEMORY_HELP, markup=False, style="dim")
-    mcp_tools = mcp_manager.get_agent_tools()
-    if loading == "deferred":
-        missing = pinned.difference(tool.name for tool in mcp_tools)
-        if missing:
-            console.print(f"Unavailable pinned tools: {', '.join(sorted(missing))}", style="yellow", markup=False)
-        plugins.append(CapabilityDiscoveryPlugin([tool for tool in mcp_tools if tool.name not in pinned]))
-        mcp_tools = [tool for tool in mcp_tools if tool.name in pinned]
-    else:
-        pinned.clear()
-    if args.workflow:
-        roles = RoleRegistry.from_specs([CODING_ROLE_SPECS["explorer"]])
-        plugins.append(WorkflowPlugin(
-            roles=roles, event_sink=_cli_subagent_sink, max_nodes=args.workflow_max_nodes,
-            max_concurrency=args.workflow_concurrency,
-        ))
-    assembled = build_coding_agent(
-        CodingAgentConfig(
-            cwd=cwd,
-            model=model,
-            session=session,
-            thinking_level=args.thinking,
-            inject_repo_map=args.repo_map,
-            context_policy=_COMPACTION_POLICIES[args.compaction_policy],
-            compaction_settings=CompactionSettings(
-                max_context_tokens=args.max_context_tokens, target_ratio=0.35, guard_window=True,
-            ),
-            retry_config=RetryConfig(max_retries=2),
-            policy_guard=policy_guard,
-            checkpoint_manager=checkpoint_mgr,
-            sandbox=sandbox,
-            skill_registry=skill_registry,
-            plan_tracker=plan_tracker,
-            mcp_tools=mcp_tools,
-            enable_diagnostics=True,
-            enable_multi_agent=True,
-            inject_multi_agent_guidance=not args.workflow,
-            extra_plugins=plugins,
-            subagent_event_sink=_cli_subagent_sink,
-        )
+    memory_mode = "semantic" if args.memory_semantic else ("rules" if args.memory else "off")
+    extra_sources = [
+        LocalDirectorySource(f"cli-{idx}", Path(src_path))
+        for idx, src_path in enumerate(getattr(args, "resource_source", None) or ())
+    ]
+    extra_expert_dirs = [
+        Path(p) for p in (getattr(args, "expert_dir", None) or ())
+    ]
+    resource_manager = ResourceManager(cwd, sources=extra_sources)
+    expert_manager = ExpertManager(cwd, extra_dirs=extra_expert_dirs)
+    resource_manager.set_consumer_resolver(
+        lambda: {
+            m.consumer_id: m.dependencies
+            for m in expert_manager.list_experts()
+            if m.source_scope in ("project", "user")
+        }
     )
+    options = AgentOptions(
+        thinking_level=args.thinking,
+        compaction_policy=args.compaction_policy,
+        max_context_tokens=args.max_context_tokens,
+        sandbox_mode=args.sandbox,
+        docker_image=args.docker_image,
+        sandbox_network=args.sandbox_network,
+        plan_mode=args.plan,
+        inject_repo_map=args.repo_map,
+        enable_multi_agent=not use_general,
+        skills_enabled=True,
+        memory_mode=memory_mode,
+        memory_batch_size=args.memory_batch_size,
+        rag=RagOptions(
+            enabled=bool(args.rag),
+            read_only_only=False,
+            embed_model=args.embed_model,
+            embed_base_url=args.embed_base_url,
+            embed_dim=args.embed_dim,
+        ),
+        load_external_mcp=True,
+        mcp_loading=loading,
+        mcp_pin=frozenset(pinned),
+        max_retries=max_retries,
+        workflow=WorkflowOptions(
+            enabled=bool(args.workflow),
+            max_nodes=args.workflow_max_nodes,
+            concurrency=args.workflow_concurrency,
+        ),
+    )
+    expert_controller: ExpertSessionController | None = None
+    try:
+        if use_general:
+            built_general = await AgentFactory.build_general(
+                resources=ws_resources,
+                model=model,
+                session=session,
+                options=options,
+                approval_callback=_confirm_tool,
+                plan_tracker=plan_tracker,
+                subagent_event_sink=_cli_subagent_sink,
+                strict_rag=False,
+                expert_id=getattr(args, "expert", None),
+                expert_manager=expert_manager,
+                resource_manager=resource_manager,
+            )
+            built = built_general
+            expert_controller = built_general.expert_controller
+            conflicts_to_print = built_general.conflicts
+            missing_pins_to_print: tuple[str, ...] = ()
+        else:
+            built_coding = await AgentFactory.build(
+                resources=ws_resources,
+                model=model,
+                session=session,
+                options=options,
+                approval_callback=_confirm_tool,
+                plan_tracker=plan_tracker,
+                subagent_event_sink=_cli_subagent_sink,
+                strict_rag=False,
+            )
+            built = built_coding
+            conflicts_to_print = built_coding.capabilities.conflicts
+            missing_pins_to_print = built_coding.capabilities.missing_pins
+    except sqlite3.Error as exc:
+        raise ValueError(f"Cannot open project memory: {exc}") from exc
+
+    for sname, err in (built.mcp_failures or {}).items():
+        console.print(f"[yellow]MCP '{sname}' failed to connect:[/yellow] {err}")
+    if built.rag_error:
+        console.print(f"[yellow]RAG MCP server failed to start:[/yellow] {built.rag_error}")
+    for conflict in conflicts_to_print:
+        console.print(conflict, style="yellow", markup=False)
+    if missing_pins_to_print:
+        console.print(
+            f"Unavailable pinned tools: {', '.join(missing_pins_to_print)}",
+            style="yellow",
+            markup=False,
+        )
+
+    memory = built.memory
+    semantic = built.semantic
+    if memory is not None:
+        console.print(_MEMORY_HELP, markup=False, style="dim")
+    skill_registry = built.skill_registry or ws_resources.skills()
+    assembled = built.assembled
     agent = assembled.session
+    if expert_controller is None and isinstance(agent, AgentSession):
+        expert_controller = ExpertSessionController(agent, expert_manager, resource_manager)
     resources.push_async_callback(agent.aclose)
     session.save_settings(
         model=model.key, api=args.api or saved.get("api"), custom_endpoint=bool(args.base_url), mcp_loading=loading,
-        mcp_pin=sorted(pinned),
-        plan_mode=args.plan, workflow=args.workflow, sandbox_mode=sandbox.name, inject_repo_map=args.repo_map,
+        mcp_pin=sorted(pinned), max_retries=max_retries,
+        plan_mode=args.plan, workflow=args.workflow, sandbox_mode=built.sandbox_name,
+        inject_repo_map=args.repo_map,
         workflow_max_nodes=args.workflow_max_nodes, workflow_concurrency=args.workflow_concurrency,
         thinking_level=args.thinking, compaction_policy=args.compaction_policy, max_context_tokens=args.max_context_tokens,
     )
     orchestrator = assembled.orchestrator
-    assert orchestrator is not None
 
+    mode_label = "general" if use_general else "coding"
+    active_exp = expert_controller.active_expert if expert_controller else None
+    exp_part = f" expert=[magenta]{active_exp.id}[/magenta]" if active_exp else ""
     console.print(
-        f"[bold]stratum[/bold] model=[cyan]{model.key}[/cyan] ({model.api}) "
+        f"[bold]stratum[/bold] mode=[cyan]{mode_label}[/cyan]{exp_part} model=[cyan]{model.key}[/cyan] ({model.api}) "
         f"compaction=[cyan]{args.compaction_policy}[/cyan] mcp=[cyan]{loading}[/cyan] "
-        f"sandbox=[cyan]{sandbox.name}[/cyan]{' (OS-isolated)' if sandbox.isolated else ' (env-sanitized)'} cwd={cwd}"
+        f"sandbox=[cyan]{built.sandbox_name}[/cyan]{' (OS-isolated)' if built.sandbox_isolated else ' (env-sanitized)'} cwd={cwd}"
     )
     console.print(
-        "[dim]Commands: /plan, /build, /usage, /stats, /context, /agents, /mcp, /repomap, /skills, /skill <name>, /index <path>, /docs, "
+        "[dim]Commands: /plan, /build, /expert, /resources, /usage, /stats, /context, /agents, /mcp, /repomap, /skills, /skill <name>, /index <path>, /docs, "
         "/resume [instructions], /abandon, /rollback <id>, /compact [focus], /tree [id] [--no-summary], /model <provider/id>, /models, /exit[/dim]"
     )
     console.print(f"Session: {session.path} · Ctrl+C pauses an active task", markup=False, style="dim")
@@ -555,13 +744,13 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
             console.print("[green]Mode: BUILD (plan approved; write/edit/bash unlocked)[/green]")
             continue
         if user_input == "/mcp":
-            servers = mcp_manager.list_servers()
+            servers = ws_resources.list_mcp_servers()
             if not servers:
                 console.print("[dim](no MCP servers connected; configure .stratum/mcp.json)[/dim]")
             else:
                 for srv in servers:
                     tnames = ", ".join(t["namespaced_name"] for t in srv["tools"])
-                    console.print(f"  [bold]{srv['name']}[/bold] ({srv['transport']}): {tnames or '(no tools)'}")
+                    console.print(f"  [bold]{srv['name']}[/bold] ({srv['transport']}, {srv.get('origin', 'unknown')}): {tnames or '(no tools)'}")
             continue
         if user_input == "/usage":
             _print_usage(console, agent)
@@ -572,8 +761,27 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
         if user_input == "/context":
             _print_context_snapshot(console, agent)
             continue
+        if user_input == "/expert" or user_input.startswith("/expert "):
+            try:
+                await _expert_command(
+                    console,
+                    expert_controller,
+                    expert_manager,
+                    resource_manager,
+                    prompt_session,
+                    user_input,
+                )
+            except (ValueError, KeyError, RuntimeError, PermissionError, OSError) as exc:
+                console.print(str(exc), markup=False, style="red")
+            continue
+        if user_input == "/resources" or user_input.startswith("/resources "):
+            try:
+                console.print(_resources_command(resource_manager, user_input), markup=False)
+            except (ValueError, RuntimeError, PermissionError, OSError) as exc:
+                console.print(str(exc), markup=False, style="red")
+            continue
         if user_input == "/agents":
-            if not orchestrator.records:
+            if orchestrator is None or not orchestrator.records:
                 console.print("[dim](no subagent runs yet; ask stratum to delegate_task or delegate_parallel)[/dim]")
             else:
                 totals = orchestrator.totals()
@@ -618,9 +826,9 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
         if user_input.startswith("/index "):
             raw_target = user_input[len("/index ") :].strip()
             try:
-                res = await mcp_manager.call_tool("rag", "docs_index", {"path": raw_target})
+                res = await ws_resources.call_builtin_rag("docs_index", {"path": raw_target})
             except KeyError:
-                console.print("[yellow]RAG MCP server not connected.[/yellow] Restart with --rag or configure .stratum/mcp.json.")
+                console.print("[yellow]RAG MCP server not connected.[/yellow] Restart with --rag.")
                 continue
             if res["is_error"]:
                 console.print(f"[red]Index failed:[/red] {res['text']}")
@@ -629,9 +837,9 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
             continue
         if user_input == "/docs":
             try:
-                res = await mcp_manager.call_tool("rag", "docs_list", {})
+                res = await ws_resources.call_builtin_rag("docs_list", {})
             except KeyError:
-                console.print("[dim](RAG MCP server not connected; restart with --rag or configure .stratum/mcp.json)[/dim]")
+                console.print("[dim](RAG MCP server not connected; restart with --rag)[/dim]")
                 continue
             console.print(res["text"], markup=False)
             continue
@@ -698,6 +906,31 @@ async def _interactive_session(args: argparse.Namespace, resources: AsyncExitSta
             console.print(f"Switched model to [cyan]{new_model.key}[/cyan] ({new_model.api})")
             continue
 
+        if user_input.startswith("@") and expert_controller is not None:
+            mention = parse_explicit_expert_command(user_input, expert_manager)
+            if mention is not None:
+                if mention.ambiguous:
+                    choices = ", ".join(m.id for m in mention.ambiguous)
+                    console.print(
+                        f"Ambiguous expert '@{mention.raw_ref}'. Use explicit ID: {choices}",
+                        markup=False,
+                        style="yellow",
+                    )
+                    continue
+                if mention.expert is not None:
+                    res = expert_controller.activate(mention.expert.id)
+                    console.print(res.message, markup=False, style="green" if res.ok else "yellow")
+                    if not res.ok:
+                        if res.plan is not None:
+                            console.print(
+                                f"  {res.plan.summary} (run `/expert install {mention.expert.id}`)",
+                                markup=False,
+                            )
+                        continue
+                    if not mention.remaining_prompt:
+                        continue
+                    user_input = mention.remaining_prompt
+
         previous_compaction = session.active_view().compaction if semantic else None
         finished: AgentEndEvent | None = None
         wrote_text = False
@@ -757,6 +990,13 @@ def _positive_limit(value: str) -> int:
     return limit
 
 
+def _non_negative_limit(value: str) -> int:
+    limit = int(value)
+    if limit < 0:
+        raise argparse.ArgumentTypeError("Expected a non-negative integer")
+    return limit
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="stratum", description="Stratum agent harness CLI with the coding profile")
     parser.add_argument("--model", help="Model spec as provider/model_id (default: openai/gpt-4.1)")
@@ -771,6 +1011,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Expose MCP schemas up front (default) or load them through history on demand")
     parser.add_argument("--mcp-pin", action="append", metavar="TOOL",
                         help="Keep this MCP tool in the static prefix in deferred mode (repeatable)")
+    parser.add_argument("--max-retries", type=_non_negative_limit, default=None,
+                        help=f"Maximum LLM retries on transient errors (default {DEFAULT_MAX_RETRIES})")
     parser.add_argument("--cwd", default=".", help="Workspace directory")
     parser.add_argument("--session", default=None, help="Session JSONL file path (open or create)")
     parser.add_argument("--resume", action="store_true", help="Reopen the last CLI session or --session file, without running it")
@@ -782,7 +1024,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--compaction-policy",
-        choices=tuple(_COMPACTION_POLICIES),
+        choices=("sync", "request", "session"),
         help="Compact synchronously (sync), prefetch during a request (request), or keep drafts across prompts (session)",
     )
     parser.add_argument(
@@ -834,6 +1076,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--sandbox-network",
         action="store_true",
         help="Allow outbound network inside Docker sandbox (disabled by default via --network=none)",
+    )
+    parser.add_argument(
+        "--general",
+        action="store_true",
+        help="Start the minimal general-purpose agent with on-demand capability discovery",
+    )
+    parser.add_argument(
+        "--expert",
+        default=None,
+        help="Explicitly activate an installed expert profile ID on startup (implies --general)",
+    )
+    parser.add_argument(
+        "--expert-dir",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Register an extra directory containing declarative expert packages (repeatable)",
+    )
+    parser.add_argument(
+        "--resource-source",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Register a trusted local resource catalog directory (repeatable)",
     )
     return parser
 

@@ -40,11 +40,15 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
 def _resolve_openai_key(request: LLMRequest, api_key: str | None) -> str | None:
+    # An explicit empty key on a custom endpoint means unauthenticated local inference.
+    # Never substitute a process credential for this opt-in.
+    if api_key == "" and request.model.base_url:
+        return ""
     if api_key:
         return api_key
     if request.model.provider == "deepseek":
-        return os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    return os.environ.get("OPENAI_API_KEY")
+        return os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY") or None
+    return os.environ.get("OPENAI_API_KEY") or None
 
 
 def _resolve_openai_base_url(request: LLMRequest) -> str:
@@ -152,6 +156,8 @@ def build_completions_payload(request: LLMRequest) -> dict[str, Any]:
             payload["max_completion_tokens"] = request.max_output_tokens
     if request.temperature is not None:
         payload["temperature"] = request.temperature
+    if request.model.supports_reasoning and request.thinking_level != "off" and request.model.provider != "deepseek":
+        payload["reasoning_effort"] = request.thinking_level
     if request.cache_key and request.cache_retention != "none" and request.model.provider == "openai":
         payload["prompt_cache_key"] = request.cache_key
     return payload
@@ -264,13 +270,13 @@ class OpenAICompletionsAdapter:
 
         async def _run() -> None:
             key = _resolve_openai_key(request, api_key)
-            if not key:
+            if key is None:
                 stream.finish(make_error_message(request, "Missing OPENAI_API_KEY"))
                 return
 
             url = f"{_resolve_openai_base_url(request)}/chat/completions"
             headers = {
-                "Authorization": f"Bearer {key}",
+                **({"Authorization": f"Bearer {key}"} if key else {}),
                 "Content-Type": "application/json",
                 **request.extra_headers,
             }
@@ -291,6 +297,8 @@ class OpenAICompletionsAdapter:
                 async with http.stream("POST", url, headers=headers, json=payload) as resp:
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")
+                        if key:
+                            body = body.replace(key, "[redacted]")
                         stream.finish(make_error_message(request, f"HTTP {resp.status_code}: {body[:500]}"))
                         return
 
@@ -419,13 +427,13 @@ class OpenAIResponsesAdapter:
 
         async def _run() -> None:
             key = _resolve_openai_key(request, api_key)
-            if not key:
+            if key is None:
                 stream.finish(make_error_message(request, "Missing OPENAI_API_KEY"))
                 return
 
             url = f"{_resolve_openai_base_url(request)}/responses"
             headers = {
-                "Authorization": f"Bearer {key}",
+                **({"Authorization": f"Bearer {key}"} if key else {}),
                 "Content-Type": "application/json",
                 **request.extra_headers,
             }
@@ -473,6 +481,8 @@ class OpenAIResponsesAdapter:
                 async with http.stream("POST", url, headers=headers, json=payload) as resp:
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")
+                        if key:
+                            body = body.replace(key, "[redacted]")
                         stream.finish(make_error_message(request, f"HTTP {resp.status_code}: {body[:500]}"))
                         return
 

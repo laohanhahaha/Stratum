@@ -71,8 +71,8 @@ async def test_cli_deferred_mcp_pins_only_explicit_tools_on_reopen(tmp_path: Pat
         args = parser.parse_args(["--cwd", str(tmp_path), *options])
         with (
             patch("stratum.cli.main.PromptSession") as prompt,
-            patch("stratum.cli.main.build_coding_agent") as build,
-            patch("stratum.cli.main.MCPManager", autospec=True) as mcp,
+            patch("stratum.application.factory.build_coding_agent") as build,
+            patch("stratum.application.resources.MCPManager", autospec=True) as mcp,
             patch("stratum.cli.main._print_usage"),
         ):
             mcp.return_value.connect_from_configs.return_value = {}
@@ -81,7 +81,7 @@ async def test_cli_deferred_mcp_pins_only_explicit_tools_on_reopen(tmp_path: Pat
             prompt.return_value.prompt_async = AsyncMock(return_value="/exit")
             assert await _run_interactive(args) == 0
             config = build.call_args.args[0]
-            assert config.mcp_tools == [pinned]
+            assert list(config.mcp_tools) == [pinned]
             assert config.extra_plugins[0].tools == (other,)
 
 
@@ -96,8 +96,8 @@ async def test_cli_configures_compaction_and_closes_at_exit(tmp_path: Path, opti
     args = build_parser().parse_args(argv)
     with (
         patch("stratum.cli.main.PromptSession") as prompt,
-        patch("stratum.cli.main.build_coding_agent") as build,
-        patch("stratum.cli.main.MCPManager", autospec=True) as mcp,
+        patch("stratum.application.factory.build_coding_agent") as build,
+        patch("stratum.application.resources.MCPManager", autospec=True) as mcp,
         patch("stratum.cli.main._print_usage"),
     ):
         mcp.return_value.connect_from_configs.return_value = {}
@@ -117,7 +117,7 @@ async def test_cli_configures_compaction_and_closes_at_exit(tmp_path: Path, opti
         assert config.compaction_settings.target_ratio == 0.35
         assert agent.prompt.call_count == 2
         agent.aclose.assert_awaited_once()
-        mcp.return_value.close_all.assert_awaited_once()
+        assert mcp.return_value.close_all.await_count == 2
 
 
 async def test_cli_compaction_status_is_transient_and_only_shown_for_slow_waits() -> None:

@@ -29,7 +29,7 @@ flowchart TD
 
 | Layer | Core Responsibility | Invariants / Extension Points |
 |---|---|---|
-| **Kernel** (`stratum.agent`, `stratum.context`, `stratum.session`, `stratum.ai`) | Execution loop, session persistence, `HookPipeline`, `ToolCatalog`, async compaction & version validation, budget control, fail-closed recovery gate, cancellation, tracing | [AST checks](../tests/architecture/test_layer_boundaries.py) cover direct imports of named domain packages in 23 selected modules. Compatibility exports and the Coding assembly entry point sit outside this check. Undeclared tools default to `side_effect="mutating"`. |
+| **Kernel** (`stratum.agent`, `stratum.context`, `stratum.session`, `stratum.ai`) | Execution loop, session persistence, `HookPipeline`, `ToolCatalog`, async compaction & version validation, budget control, persistent child channels, independent supervision & managed processes, fail-closed recovery gate, cancellation, tracing | [AST checks](../tests/architecture/test_layer_boundaries.py) cover direct imports of named upper/domain packages (including `stratum.resources` and `stratum.experts`) in 25 kernel modules. Compatibility exports and profile assembly entry points sit outside this check. Undeclared tools default to `side_effect="mutating"`. |
 | **Plugins** (`stratum.plugins`) | Concrete tools, domain `ContextContributor`s, `SummaryPolicy` implementations, `RecoveryVerifier` / `RollbackProvider` adapters, and `AccessPolicy` guards | Explicit Python module composition via `CapabilityPlugin.install(PluginAssemblyContext)` — no dynamic discovery or cross-process plugin RPC. |
 | **Profiles** (`stratum.profiles`) | Identity, plugins, role registry and default policies | `assemble_agent()` accepts an `AgentProfile`. `CodingProfile` provides default, reviewer and explorer configurations. |
 | **Hosts** (`cli`, `evals`, Python callers) | Interaction, approval and evaluation | Select profiles and authorize operations. |
@@ -349,3 +349,75 @@ With `--memory-semantic` the CLI also feeds [SemanticBatch](../src/stratum/memor
 `notes.save(key, text, ttl_seconds=3600)` sets a one-hour lifetime. `notes.update(key, text)` and accepted changes preserve the current deadline. `notes.expire(key, seconds)` changes it, and `notes.expire(key, None)` removes it while the note is active. Lookups filter expired keys before BM25 and vector candidate limits. `notes.prune()` removes expired rows from the index and metadata. Retention applies to the project index only. SQLite deletion does not guarantee secure erasure.
 
 The [offline evaluation](../evals/memory.py) reports key extraction accuracy, Recall@3, MRR@3, unrelated queries with hits, and lifecycle checks. It uses synthetic prompts with a single expected key per positive query. It exits unsuccessfully on a top-ranked mismatch or failed check. It measures local keyword retrieval and extraction, independently of model answer quality or embedding providers.
+
+## 4. Harness Upgrade: Lazy Discovery, Shared Resources, Explicit Experts & Supervision
+
+To support general-purpose tasks and multi-domain specialization without bloating the kernel or first-turn prompt prefix, Stratum extends the layered architecture with five orthogonal subsystems while keeping `CodingProfile`, `mcp_loading="static"`, CLI defaults, Web defaults, and JSONL sessions backward-compatible (see [docs/harness-migration.zh-CN.md](harness-migration.zh-CN.md)).
+
+### 4.1 Unified On-Demand Capability Discovery & Lazy First-Use Initialization
+
+[CapabilityRegistry](../src/stratum/plugins/capabilities.py) unifies deferred tools, lazy factory-backed plugins (`LazyCapability`), L1/L2/L3 skill metadata (`SkillCapabilityEntry`), and lazy MCP servers (`LazyMCPServerSpec`, supporting both manifest-driven tool discovery and server-first connection) under a single BM25 index and four explicit lifecycle states (`installed` -> `discoverable` -> `initialized` -> `loaded_in_context`):
+
+- **Minimal General Entry Point ([profiles/general.py](../src/stratum/profiles/general.py))**: `build_general_agent` / `AgentFactory.build_general` keeps only `read`, `search_capabilities`, and `invoke_capability` (plus host-pinned tools) resident in Zone A.
+- **Singleflight & Fail-Closed Guards**: Concurrent first-use calls serialize behind per-capability / per-server `asyncio.Lock` gates (`MCPManager.ensure_connected`), rolling back failed or cancelled startups so later retries stay clean. If a lazily initialized tool escalates `side_effect` (e.g. declared `read_only` but initializes as `mutating`) or mutates its schema past validation, invocation fails closed.
+- **Policy & Governance Parity**: `_LazyToolProxy` carries declared `side_effect` and parameter schemas before initialization so `WorkspacePolicyGuard`, Plan Mode, and approval callbacks execute *before* starting any lazy factory or MCP subprocess.
+
+**Measured First-Turn Tool Definition Footprint & Lazy Launch Counts**
+
+Measured offline in an isolated temporary workspace on `openai/gpt-4.1` via compact UTF-8 JSON serialization of `tools` produced by `build_completions_payload` and `build_responses_payload` (with local `stratum.mcp.demo_server` stdio manifest attached to the General Agent, plus 11 lazy built-in capabilities = 15 discoverable entries):
+
+| Entry Point | Resident Tools | `openai-completions` `tools` (UTF-8 bytes) | `openai-responses` `tools` (UTF-8 bytes) |
+|---|---|---:|---:|
+| `CodingProfile` (`build_coding_agent`) | 12 (`read`, `write`, `edit`, `grep`, `repo_map`, `symbol_outline`, `find_references`, `bash`, `session_recall`, `delegate_task`, `delegate_parallel`, `background_job`) | 9,444 | 9,288 |
+| `build_general_agent` (`GeneralAgentConfig`) | 3 (`read`, `search_capabilities`, `invoke_capability`) | 1,183 | 1,144 |
+
+Lifecycle verification on a 4-turn offline `FauxProvider` prompt (`search_capabilities` -> `grep` + `mcp__demo__eval_math` -> second `mcp__demo__eval_math` -> final reply):
+
+| Checkpoint | Discoverable | Initialized Capabilities | Factory Init Count | Local `demo` MCP Process Launches |
+|---|---:|---:|---:|---:|
+| After assembly (startup) | 15 | 0 | 0 | 0 |
+| After `search_capabilities` only | 15 | 0 | 0 | 0 |
+| After 1× `grep` + 2× `mcp__demo__eval_math` | 13 | 2 (`grep`, `mcp__demo__eval_math`) | 2 (`1` each) | 1 (reused on 2nd call) |
+
+### 4.2 Centralized Resource Management (`stratum.resources`)
+
+[ResourceManager](../src/stratum/resources/manager.py) scans and manages shared Skills, MCP servers, and Plugins with deterministic precedence (`project > user > builtin`), never relocating existing user files:
+
+- **7-State Diagnostics**: Classifies every declared dependency as `ready`, `not_installed`, `version_conflict`, `unconfigured`, `auth_required`, `disabled_by_policy`, or `unavailable`, using zero-dependency SemVer evaluation ([semver.py](../src/stratum/resources/semver.py)).
+- **Preview-First Transactional Installation**: `plan_install()` produces a pure preview (`reuse`, `install`, `update`, `conflict`, `manual`, `blocked`); `apply_plan(..., confirmed=True)` enforces path confinement, symlink/secret blocking, SHA-256 integrity verification ([security.py](../src/stratum/resources/security.py)), and full filesystem rollback on partial failure.
+- **Reference Tracking & Safe Cleanup**: `.stratum/resources.lock.json` tracks consumer references (e.g. `expert:architect`, `expert:urban-analyst`) without secrets. Uninstalling an expert removes only its reference; `prune_unreferenced()` explicitly cleans only zero-reference managed resources while preserving user-managed assets.
+
+### 4.3 Explicit Expert Profiles (`stratum.experts`)
+
+[ExpertManager](../src/stratum/experts/manager.py) and [ExpertSessionController](../src/stratum/experts/controller.py) implement declarative, explicit-only expert presets (`profile.yaml` + `PROFILE.md`):
+
+- **Strict Package Validation**: Rejects bundled `SKILL.md`, `skills/`, executable `*.py`, `mcp.json`, MCP launch keys (`command`/`args`/`url`), embedded secrets, or `activation != explicit`.
+- **Explicit-Only Activation**: Ordinary prompts remain a neutral general assistant. Experts activate only through explicit host actions (`--expert`, `/expert use`, leading user-input `@<expert>`, or the Web Expert Square), never from model prose, tool output, quoted text, or subagent messages.
+- **Atomic Switching & Zero-Residue Restoration**: At most one active expert per session. Required dependencies are checked *before* mutating session state so failed switches leave the previous state intact. Active expert instructions mount into Zone A under `owner="expert:<id>"` and persist as branch-local `ExtensionEntry(namespace="expert")` records; reload, branch switch, and compaction restore or clear guidance and capability scope with zero permission residue.
+
+### 4.4 Persistent Subagents & Controlled Parent-Child Channel
+
+[ParentChildChannel](../src/stratum/agent/child_channel.py) and [SubagentOrchestrator](../src/stratum/agent/multi_agent.py) extend context-isolated delegation with persistent child sessions (`spawn_child`, `assign_task`, `steer_child`, `reply_child`, `wait_child`, `cancel_child`, `close_child`):
+
+- **Strict Parent-Child Topology**: Distinct `agent_id`, `task_id`, `job_id`, and `message_id`. Children may only emit `result`, `blocked`, or `finding` to their runtime-bound parent via `ReportParentTool`; forged recipients, cross-session delivery, sibling messaging, broadcast, nested delegation, and `search_capabilities`/`invoke_capability` bypasses are rejected by the runtime.
+- **Safe Delivery & Recovery**: Messages filter by active branch, deduplicate by `message_id`, enforce queue caps, wake waiters via `asyncio.Event` without polling, and persist atomically to `<parent>.children/channel.json` for file-backed sessions (marking in-flight tasks `unknown` after restart; in-memory sessions stay process-local). Idle sessions do not trigger paid inference unless the host opts into bounded `auto_wake_on_child_done`.
+
+Each persistent child can have one outstanding blocking question. A concurrent question receives an actionable tool error. The reply identifies the original message and task. Reply, timeout and cancellation retire that question. The runtime acknowledges accepted assignments and synchronously delivered results so repeated tasks do not consume pending queue capacity.
+
+### 4.5 Independent Supervision, Timeouts & Managed Process Isolation
+
+[TaskSupervisor](../src/stratum/agent/supervisor.py), `ProgressTracker`, and `ManagedProcessRunner` govern execution independently of LLM turns with injectable clocks:
+
+- **Liveness vs. Forward Progress**: Separates `heartbeat()` from `progress()`, distinguishing `waiting_slot`, `waiting_approval`, `waiting_parent`, `running`, `stalled`, `failed`, `timed_out`, `cancelled`, and `unknown`.
+- **Independent Timeouts & Safe Retries**: `AgentLoop` enforces independent `llm_timeout_sec` and `tool_timeout_sec`. `TaskSupervisor` retries only explicitly safe/idempotent work with bounded backoff; mutating timeouts, unresponsive cancellations past grace period, and crashes settle to `unknown` with a `reconciliation_id` and `reconcile()` hook—never blindly replaying uncertain side effects.
+- **Process-Isolation Boundary**: Async cancellation handles cooperative coroutines; work that can block the event loop or spawn external trees runs through `ManagedProcessRunner` in an isolated OS process group (`taskkill /F /T` on Windows, `os.killpg` on POSIX), ensuring timeout/stall/cancel/`aclose` leaves zero orphan processes. In-process supervision explicitly cannot forcibly preempt arbitrary C-extension or uncooperative third-party threads without process isolation.
+
+Every orchestrator uses independent supervision. The default task deadline comes from `default_wall_time_sec` (180 seconds) unless the host supplies `SupervisionConfig.task_timeout_sec`. Tool timeouts use the actual timeout context to distinguish an upstream exception from expiry of the framework deadline.
+
+Cancellation signals the worker and waits up to `cancel_grace_sec`. An interrupted write without a confirmed result and an unresponsive worker both require reconciliation. The task retains all unresolved tool IDs in `reconciliation_ids`, with the first ID available as `reconciliation_id`. The latest persistent task record is stored with the child binding. Opening the file session restores the pending outcome. The host verifies all effects before calling `orchestrator.supervisor.reconcile(task_id, succeeded=...)`. The verified status is saved without replaying the task.
+
+### 4.6 Local Web Expert Square & Shared Resource Hub
+
+[web/src/Experts.tsx](../web/src/Experts.tsx) and [src/stratum/web.py](../src/stratum/web.py) integrate a searchable, tag-filterable Expert Square and Shared Resource view into the local Web UI. All mutating operations (`expert_install`, `expert_create`, `expert_import`, `expert_export`, `expert_uninstall`, `resource_prune`) respect Plan/Build Mode gating and the existing loopback host/origin restrictions. Web sessions keep external MCP disabled by default (`allow_external_mcp=False`, opt-in via `--allow-external-mcp`) in alignment with the local Web security boundary, and dynamically mount expert-required skill tools (`skill_load`, `skill_read_resource`) into the active session when an expert is summoned (releasing them cleanly on exit).
+
+The Web client sends the displayed `plan_id` with its confirmation. The host recomputes the fingerprint from the expert manifest, selected options, and plan items including source, version, permissions, and package digest. A mismatch returns a fresh preview with `applied=false`. The installer checks the candidate digest again before applying the operation. An opted-in Web host refreshes changed MCP servers and updates the live tool catalog, reusing unchanged connections. Host restrictions on skill loading are checked during preview, activation, and session restoration.
