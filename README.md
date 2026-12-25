@@ -222,3 +222,9 @@ python -m pytest -q
 ```
 
 单独运行 `python -m evals.memory` 可以在临时工作区验证记忆检索和生命周期，无需模型密钥。有关插件装配、会话恢复和权限边界，参阅[架构说明](docs/architecture.md)和[配置与迁移指南](docs/harness-migration.zh-CN.md)。
+
+### 持续集成与交付
+
+[CI/CD 工作流](.github/workflows/ci.yml)在向 `main` 推送代码或提交合并请求时运行，也可以从 [GitHub Actions](https://github.com/laohanhahaha/Stratum/actions/workflows/ci.yml) 手动启动。它会构建并安装 Python 包，检查代码和类型，运行全量测试，构建 Web 工作区，并在源码目录外验证两个启动命令。
+
+`main` 分支通过检查后，可在对应运行记录的 Artifacts 中下载 `stratum-<提交 SHA>`，保留期为 14 天。解压后，`dist/` 包含 Python wheel，`web/dist/` 包含前端文件。安装 wheel 时请同时安装 `web` 可选依赖，再从解压目录运行 `stratum-web --cwd . --dist web/dist`。工作流仅交付构建产物，不会发布到 PyPI 或部署到服务器。

@@ -1,0 +1,73 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: 测试、构建与交付
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: 创建 Python 虚拟环境
+        run: |
+          python -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: 构建并安装 Python wheel
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          wheels=(dist/*.whl)
+          python -m pip install "${wheels[0]}[dev,web,codeintel,rag]"
+          python -m pip check
+
+      - name: 运行 Ruff 和 Pyright
+        run: |
+          python -m ruff check src tests evals
+          python -m pyright
+
+      - name: 运行全量测试
+        run: python -m pytest -q --durations=5
+
+      - name: 检查 TypeScript 并构建 Web 工作区
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          test -s dist/index.html
+
+      - name: 在源码目录外验证安装后的命令行和 Web 入口
+        working-directory: ${{ runner.temp }}
+        run: |
+          stratum --help
+          stratum-web --help
+
+      - name: 在 main 分支交付 Python 安装包和前端文件
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stratum-${{ github.sha }}
+          path: |
+            dist/*.whl
+            web/dist/
+          if-no-files-found: error
+          retention-days: 14
